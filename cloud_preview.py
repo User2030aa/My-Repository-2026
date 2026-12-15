@@ -1,5 +1,5 @@
 """Independent cloud connectivity preview. No uploads, no patient data."""
-import os, json, html, secrets, hmac, time, threading, base64, urllib.request
+import os, json, html, secrets, hmac, time, threading, base64, urllib.request, urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 
@@ -109,9 +109,33 @@ class Handler(BaseHTTPRequestHandler):
             LAST_CALL = now
         try:
             result = answer()
-        except Exception:
-            self.send_page(502, self.page("<p>تعذر الاتصال بالخدمة الخارجية. لم تُعد المحاولة تلقائيًا.</p>"))
+        except urllib.error.HTTPError as exc:
+            code = int(exc.code)
+            # Never log credentials, provider error bodies, or user content.
+            print(f"claude_preview provider_http_status={code}", flush=True)
+            hints = {
+                400: "رفضت الخدمة الطلب. تحقق من إعدادات النموذج ورصيد API وحدود الإنفاق.",
+                401: "مفتاح API غير صالح أو منتهي أو ملغى.",
+                403: "لا يملك المفتاح صلاحية الوصول المطلوبة.",
+                404: "تحقق من معرف النموذج وإتاحته للمفتاح.",
+                429: "تم بلوغ حد الاستخدام أو الإنفاق.",
+                500: "خطأ داخلي لدى Claude.",
+                503: "الخدمة الخارجية غير متاحة مؤقتًا.",
+                529: "الخدمة الخارجية مثقلة بالطلبات."
+            }
+            hint = hints.get(code, "راجع حالة الخدمة وإعدادات API.")
+            exc.close()
+            self.send_page(502, self.page(f"<p>رمز استجابة Claude: {code}</p><p>{html.escape(hint)}</p><p>لم تُعد المحاولة تلقائيًا.</p><a href='/'>معاينة جديدة</a>"))
             return
+        except (urllib.error.URLError, TimeoutError):
+            print("claude_preview transport_error", flush=True)
+            self.send_page(502, self.page("<p>تعذر الاتصال الشبكي أو انتهت مهلة الاستجابة. لم تُعد المحاولة تلقائيًا.</p><a href='/'>معاينة جديدة</a>"))
+            return
+        except Exception:
+            print("claude_preview unexpected_error", flush=True)
+            self.send_page(502, self.page("<p>حدث خطأ داخلي غير متوقع. لم تُعد المحاولة تلقائيًا.</p><a href='/'>معاينة جديدة</a>"))
+            return
+        print("claude_preview provider_response_received", flush=True)
         self.send_page(200, self.page("<pre>" + html.escape(result) + "</pre><a href='/'>اختبار جديد</a>"))
 
 if __name__ == "__main__":
