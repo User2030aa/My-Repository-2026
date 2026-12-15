@@ -51,5 +51,39 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(self.request("POST", "/confirm", payload, self.auth)[0], 403)
             mock.assert_called_once_with()
 
+
+    def test_numeric_csv(self):
+        from cloud_tools import analyze_csv, SAMPLE
+        self.assertEqual(analyze_csv(SAMPLE), {"rows":3,"amount":"600.00","rejected":"30.00","rejection_rate_pct":"5.00"})
+        for raw in (b"patient,amount\nname,1", b"amount,rejected\n1,2", b"amount,rejected\n=1,0", b"amount,rejected\n0,0"):
+            with self.assertRaises(ValueError):
+                analyze_csv(raw)
+
+    def test_public_mcp_demo(self):
+        from cloud_tools import rpc
+        def call(method, params):
+            return rpc({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+        self.assertEqual(call("initialize", {"protocolVersion":"2025-11-25"})["result"]["protocolVersion"], "2025-11-25")
+        self.assertEqual(len(call("tools/list", {})["result"]["tools"]), 2)
+        result = call("tools/call", {"name":"demo_csv_analysis","arguments":{}})
+        self.assertIn("5.00", result["result"]["content"][0]["text"])
+        self.assertIn("error", call("tools/call", {"name":"demo_csv_analysis","arguments":{"file":"private"}}))
+
+    def test_csv_route_requires_auth(self):
+        with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
+            self.assertEqual(self.request("GET", "/csv")[0], 401)
+            self.assertEqual(self.request("GET", "/csv", auth=self.auth)[0], 200)
+
+    def test_multipart_upload(self):
+        from cloud_tools import extract_upload, SAMPLE, analyze_csv
+        boundary = "test-boundary"
+        raw = (b'--test-boundary\r\nContent-Disposition: form-data; name="token"\r\n\r\nabc\r\n'
+               b'--test-boundary\r\nContent-Disposition: form-data; name="synthetic"\r\n\r\nyes\r\n'
+               b'--test-boundary\r\nContent-Disposition: form-data; name="file"; filename="synthetic.csv"\r\nContent-Type: text/csv\r\n\r\n'
+               + SAMPLE + b'\r\n--test-boundary--\r\n')
+        token, file = extract_upload("multipart/form-data; boundary=" + boundary, raw)
+        self.assertEqual(token, "abc")
+        self.assertEqual(analyze_csv(file)["rejection_rate_pct"], "5.00")
+
 if __name__ == "__main__":
     unittest.main()
