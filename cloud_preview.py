@@ -124,6 +124,24 @@ class Handler(BaseHTTPRequestHandler):
                 529: "الخدمة الخارجية مثقلة بالطلبات."
             }
             hint = hints.get(code, "راجع حالة الخدمة وإعدادات API.")
+            # Classify only known phrases. Do not disclose the raw response or secrets.
+            if code == 400:
+                category = "other_invalid_request"
+                try:
+                    error_data = json.loads(exc.read(16384))
+                    msg = str(error_data.get("error", {}).get("message", "")).lower()
+                    if "credit balance" in msg or "insufficient credits" in msg:
+                        category = "insufficient_credit"
+                        hint = "رصيد Claude API غير كافٍ. راجع صفحة الفوترة قبل أي دفع."
+                    elif "spend limit" in msg or "spending limit" in msg or "usage limit" in msg:
+                        category = "spend_limit"
+                        hint = "تم بلوغ حد الإنفاق أو الاستخدام. راجع حدود مساحة العمل."
+                    elif "model" in msg and any(x in msg for x in ("invalid", "not found", "not supported", "not available", "access")):
+                        category = "model_configuration"
+                        hint = "تحقق من معرف النموذج والصلاحيات المرتبطة به."
+                except (ValueError, TypeError, AttributeError, OSError):
+                    category = "unclassified_error"
+                print(f"claude_preview provider_error_category={category}", flush=True)
             exc.close()
             self.send_page(502, self.page(f"<p>رمز استجابة Claude: {code}</p><p>{html.escape(hint)}</p><p>لم تُعد المحاولة تلقائيًا.</p><a href='/'>معاينة جديدة</a>"))
             return
