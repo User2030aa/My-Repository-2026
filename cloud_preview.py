@@ -8,8 +8,8 @@ LOCK = threading.Lock()
 PENDING = {}
 LAST_CALL = 0
 PASSWORD = os.getenv("DEMO_PASSWORD", "")
-KEY = os.getenv("ANTHROPIC_API_KEY", "")
-MODEL = os.getenv("CLAUDE_MODEL", "")
+KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+MODEL = os.getenv("CLAUDE_MODEL", "").strip()
 READY = len(PASSWORD) >= 24 and bool(KEY and MODEL)
 
 def answer():
