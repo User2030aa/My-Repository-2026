@@ -1,0 +1,16 @@
+services:
+  - type: web
+    name: ask-claude-cloud-preview-2026
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: python -m unittest -v test_cloud_preview
+    startCommand: python cloud_preview.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: DEMO_PASSWORD
+        generateValue: true
+      - key: ANTHROPIC_API_KEY
+        sync: false
+      - key: CLAUDE_MODEL
+        sync: false
