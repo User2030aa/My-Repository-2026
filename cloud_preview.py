@@ -1,11 +1,13 @@
-"""Independent cloud connectivity preview. No uploads, no patient data."""
-import os, json, html, secrets, hmac, time, threading, base64, urllib.request, urllib.error
+"""Cloud connectivity and synthetic-only analytics preview."""
+import os, json, html, secrets, hmac, time, threading, base64, urllib.request, urllib.error, csv
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
+from cloud_tools import VERSION, MAX_BODY, analyze_csv, extract_upload, rpc
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
 PENDING = {}
+CSV_PENDING = {}
 LAST_CALL = 0
 PASSWORD = os.getenv("DEMO_PASSWORD", "")
 KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
@@ -57,9 +59,15 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def page(self, body):
-        return '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Cloud connectivity preview</title><style>body{font-family:system-ui;max-width:640px;margin:40px auto;padding:16px;line-height:1.8}button{padding:12px}pre{white-space:pre-wrap}</style><h1>اختبار الاتصال السحابي</h1>' + body + '</html>'
+        return '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ask Claude Cloud Preview 6</title><style>body{font-family:system-ui;max-width:640px;margin:40px auto;padding:16px;line-height:1.8}button{padding:12px}pre{white-space:pre-wrap}</style><h1>اختبار الاتصال السحابي</h1>' + body + '</html>'
 
     def do_GET(self):
+        if self.path == "/mcp":
+            self.send_page(405, "POST JSON-RPC only", "text/plain")
+            return
+        if self.path == "/csv":
+            self.csv_form()
+            return
         if self.path == "/healthz":
             self.send_page(200, '{"status":"up"}', "application/json")
             return
@@ -78,10 +86,67 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(429, "Too many pending previews", "text/plain")
                 return
             PENDING[token] = now + 300
-        self.send_page(200, self.page('<p>معاينة تجريبية مستقلة؛ لا تدعم رفع الملفات أو بيانات المرضى أو الربط داخل ChatGPT.</p><p>النص الوحيد المسموح بإرساله إلى Claude:</p><pre dir="ltr">' + html.escape(PROMPT) + '</pre><form method="post" action="/confirm"><input type="hidden" name="token" value="' + token + '"><button name="approve" value="yes">أوافق على إرسال النص المحدد (قد تُحتسب تكلفة API)</button></form>'))
+        self.send_page(200, self.page('<p>معاينة سحابية تجريبية. لا تستخدم بيانات المرضى أو بيانات العمل. <a href="/csv">تحليل CSV رقمي اصطناعي</a></p><p>النص الوحيد المسموح بإرساله إلى Claude:</p><pre dir="ltr">' + html.escape(PROMPT) + '</pre><form method="post" action="/confirm"><input type="hidden" name="token" value="' + token + '"><button name="approve" value="yes">أوافق على إرسال النص المحدد (قد تُحتسب تكلفة API)</button></form>'))
+
+    def csv_form(self):
+        if not self.authorized():
+            return
+        now = time.monotonic()
+        token = secrets.token_urlsafe(32)
+        with LOCK:
+            for k in list(CSV_PENDING):
+                if CSV_PENDING[k] < now:
+                    del CSV_PENDING[k]
+            if len(CSV_PENDING) >= 100:
+                self.send_page(429, "Too many pending uploads", "text/plain")
+                return
+            CSV_PENDING[token] = now + 300
+        self.send_page(200, self.page('<h2>تحليل CSV اصطناعي</h2><p>ملف UTF-8 بعمودين فقط، amount,rejected، وأرقام غير سالبة. الحد 64 KB و1000 سطر. لا ترفع سجلات حقيقية أو بيانات مرضى. التحليل بالحساب المباشر على Render، وليس بواسطة Claude. لا يتم حفظ الملف أو إرساله إلى Claude.</p><pre dir="ltr">amount,rejected\n100,10\n200,20\n300,0</pre><form action="/csv" method="post" enctype="multipart/form-data"><input type="hidden" name="token" value="' + token + '"><input type="file" name="file" accept=".csv" required><p><label><input type="checkbox" name="synthetic" value="yes" required> أؤكد أن البيانات اصطناعية فقط وأوافق على معالجتها على الخادم السحابي.</label></p><button>تحليل الملف</button></form><a href="/">العودة</a>'))
+
+    def csv_submit(self):
+        if not self.authorized():
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= MAX_BODY:
+                raise ValueError("size")
+            token, raw = extract_upload(self.headers.get("Content-Type", ""), self.rfile.read(size))
+            with LOCK:
+                if CSV_PENDING.pop(token, 0) <= time.monotonic():
+                    self.send_page(403, "Expired or used confirmation", "text/plain")
+                    return
+            result = analyze_csv(raw)
+        except (ValueError, TypeError, UnicodeError, csv.Error):
+            self.send_page(400, self.page('<p>ملف غير صالح. استخدم عمودين رقميين فقط وفق المثال.</p><a href="/csv">معاينة جديدة</a>'))
+            return
+        self.send_page(200, self.page('<h2>نتائج الحساب</h2><pre dir="ltr">' + html.escape(json.dumps(result, indent=2)) + '</pre><a href="/csv">ملف جديد</a>'))
+
+    def mcp_post(self):
+        origin = self.headers.get("Origin")
+        if origin and origin not in ("https://chatgpt.com", "https://chat.openai.com", "https://ask-claude-cloud-preview-2026.onrender.com"):
+            self.send_page(403, "Origin rejected", "text/plain")
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < size <= 8192:
+                raise ValueError("request")
+            response = rpc(json.loads(self.rfile.read(size)))
+        except (ValueError, UnicodeError, RecursionError):
+            self.send_page(400, "Invalid request", "text/plain")
+            return
+        if response is None:
+            self.send_page(202, "", "application/json")
+        else:
+            self.send_page(200, json.dumps(response), "application/json")
 
     def do_POST(self):
         global LAST_CALL
+        if self.path == "/mcp":
+            self.mcp_post()
+            return
+        if self.path == "/csv":
+            self.csv_submit()
+            return
         if self.path != "/confirm":
             self.send_page(404, "Not found", "text/plain")
             return
