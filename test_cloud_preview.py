@@ -7,6 +7,9 @@ from http.server import ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import urlencode
 import re
+import subprocess
+import sys
+from pathlib import Path
 import cloud_preview as app
 
 class PreviewTests(unittest.TestCase):
@@ -112,6 +115,30 @@ class PreviewTests(unittest.TestCase):
         token, file = extract_upload("multipart/form-data; boundary=" + boundary, raw)
         self.assertEqual(token, "abc")
         self.assertEqual(analyze_csv(file)["rejection_rate_pct"], "5.00")
+
+class V7DeploymentGate(unittest.TestCase):
+    """Run the complete V7 suite in the existing Render build command."""
+
+    def test_v7_suite_without_production_credentials(self):
+        # Explicit module names fail if any required test module is missing.
+        # Pass only runtime settings, never provider or tunnel credentials.
+        allowed = {"PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "TMP", "TEMP",
+                   "LANG", "LC_ALL", "LD_LIBRARY_PATH"}
+        env = {key: value for key, value in os.environ.items() if key in allowed}
+        modules = [
+            "test_v7_file_engine", "test_v7_local", "test_v7_mcp_adapter",
+            "test_v7_media", "test_v7_public_staging", "test_v7_release",
+            "test_v7_transfer", "test_v7_verification",
+        ]
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "-v", *modules],
+            cwd=Path(__file__).resolve().parent, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, timeout=180, check=False,
+        )
+        print(result.stdout, flush=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
