@@ -112,6 +112,33 @@ def approval_page(ref):
     with LOCK:
         task=get(ref)
         return {k:task[k] for k in ("status","prompt","sha","csrf")}
+def provider_payload(model,prompt):
+    # Keep the existing hard output ceiling and the exact approved prompt.
+    payload={"model":model,"max_tokens":2048,"messages":[{"role":"user","content":prompt}]}
+    # Only use settings documented for these model families. Newer default
+    # thinking models can exhaust the output budget before producing text.
+    if re.match(r"^claude-sonnet-5-5(?:-\d{8})?$",model):
+        payload["output_config"]={"effort":"low"}
+        payload["thinking"]={"type":"between_tools"}
+    elif re.match(r"^claude-opus-5-5(?:-\d{8})?$",model):
+        payload["output_config"]={"effort":"low"}
+    elif re.match(r"^claude-(?:sonnet-5|opus-5|haiku-5-5)(?:-\d{8})?$",model):
+        payload["output_config"]={"effort":"low"}
+        payload["thinking"]={"type":"disabled"}
+    elif re.match(r"^claude-(?:fable|mythos)-5(?:-|$)",model):
+        payload["output_config"]={"effort":"low"}
+    return payload
+
+def provider_text(data):
+    blocks=data.get("content")
+    if not isinstance(blocks,list): return "", "invalid_provider_content"
+    text="\n".join(x["text"] for x in blocks if isinstance(x,dict) and x.get("type")=="text" and isinstance(x.get("text"),str)).strip()
+    stop=data.get("stop_reason")
+    if not text:
+        reason="max_tokens_without_text" if stop=="max_tokens" else "provider_refusal_without_text" if stop=="refusal" else "empty_provider_text"
+        return "",reason
+    return text,None
+
 def approve(ref,csrf,sha):
     with LOCK:
         task=get(ref)
@@ -120,15 +147,15 @@ def approve(ref,csrf,sha):
         task["status"]="sending"; prompt=task["prompt"]
     # No retries. Never send raw files. Browser action is the only dispatch path.
     try:
-        req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps({"model":MODEL,"max_tokens":2048,"messages":[{"role":"user","content":prompt}]}).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
+        req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps(provider_payload(MODEL,prompt)).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
         with urllib.request.urlopen(req,timeout=25) as response:
             data=json.loads(response.read(1048576))
-        result="\n".join(x["text"] for x in data["content"] if isinstance(x,dict) and x.get("type")=="text" and isinstance(x.get("text"),str)).strip()
+        result,reason=provider_text(data)
         if not result:
-            print("cloud_private provider_empty_text",flush=True)
+            print("cloud_private provider_response_failure="+reason,flush=True)
             with LOCK:
-                task=get(ref); task.update(status="failed",error="empty_provider_text")
-            return {"status":"failed","reason":"empty_provider_text","retry":False}
+                task=get(ref); task.update(status="failed",error=reason)
+            return {"status":"failed","reason":reason,"retry":False}
         with LOCK:
             task=get(ref); task.update(status="partial" if data.get("stop_reason")=="max_tokens" else "completed",answer=result,stop_reason=data.get("stop_reason"))
     except Exception:
