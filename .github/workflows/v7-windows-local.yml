@@ -1,0 +1,31 @@
+name: V7 Windows local compatibility
+on:
+  pull_request:
+    paths:
+      - 'v7_*.py'
+      - 'test_v7_*.py'
+      - '.github/workflows/v7-windows-local.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'v7_*.py'
+      - 'test_v7_*.py'
+      - '.github/workflows/v7-windows-local.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  synthetic-local:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Synthetic local MCP and file worker tests
+        run: python -m unittest -v test_v7_local test_v7_file_engine test_v7_transfer
+      - name: Local runtime self-test
+        run: python v7_local.py --self-test

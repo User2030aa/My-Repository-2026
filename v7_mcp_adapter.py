@@ -232,6 +232,20 @@ def media_readiness():
             "asset_hashes_verified_on_use":True}
 
 def v7_file_capabilities():
+    if sys.platform=="win32":
+        return {"synthetic_only":True,"public_nonconfidential_staging_enabled":False,
+                "worker_platform_supported":True,"worker_mode":"windows_bounded_streaming",
+                "native_formats":{k:cloud_files.KINDS[k] for k in sorted(STREAM_FORMATS)},
+                "plain_text_formats":sorted(TEXT_ALIASES),"missing_python_dependencies":{},
+                "media_readiness":{"media_enabled":False},"max_staged_bytes":QUOTA,
+                "max_analysis_bytes":0,"streaming_formats":sorted(STREAM_FORMATS|TEXT_ALIASES),
+                "max_streaming_analysis_bytes":min(QUOTA,STREAM_MAX_BYTES),
+                "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":False},
+                "analysis_scope":"synthetic UTF-8 text and table streaming only",
+                "limitations":["No native Windows Office, PDF, image, audio, archive or video parsing.",
+                               "Fixed-size parser buffers and 22-second parent timeout; POSIX memory/CPU rlimits unavailable.",
+                               "Text and numeric summaries only; no code execution or provider calls."],
+                "external_provider_calls":0}
     caps=cloud_files.capabilities()
     native=dict(caps["formats"])
     missing={}
@@ -256,7 +270,7 @@ def _stream_worker(source, parser_format):
     if not cloud_files.SLOTS.acquire(blocking=False):
         raise ValueError("Analysis worker busy")
     try:
-        env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
+        env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL","SYSTEMROOT","WINDIR") if key in os.environ}
         command=[sys.executable,"-I",str(Path(__file__).with_name("v7_file_engine.py").resolve()),parser_format]
         r=subprocess.run(command,stdin=source,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=22,check=False)
         if r.returncode or len(r.stdout)>64*1024:
@@ -269,8 +283,8 @@ def _stream_worker(source, parser_format):
 
 def v7_analyze_file(transfer_ref,format):
     """Run permitted staged bytes through the existing isolated parser."""
-    if not sys.platform.startswith("linux"):
-        raise ValueError("Isolated analysis worker requires Linux")
+    if not (sys.platform.startswith("linux") or sys.platform=="win32"):
+        raise ValueError("Unsupported analysis worker platform")
     if not isinstance(format,str) or not re.fullmatch(r"[a-z0-9]{1,12}",format):
         raise ValueError("Invalid format")
     caps=v7_file_capabilities()
@@ -279,6 +293,8 @@ def v7_analyze_file(transfer_ref,format):
         raise ValueError("Unsupported format/dependency")
     with LOCK:
         t=_get(transfer_ref)
+        if sys.platform=="win32" and t["scope"]!="synthetic":
+            raise ValueError("Windows worker accepts only synthetic fixtures")
         stream_mode=parser_format in STREAM_FORMATS and t["size"]>caps["max_analysis_bytes"]
         limit=caps["max_streaming_analysis_bytes"] if stream_mode else caps["max_analysis_bytes"]
         if not t["verified"] or not 0<t["size"]<=limit:

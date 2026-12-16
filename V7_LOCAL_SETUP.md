@@ -24,12 +24,7 @@ be verified before declaring connectivity.
 
 ## Scope
 
-The Windows-native runtime supports the staging, integrity, CSV totals, and
-caller-supplied reconciliation tools. The existing isolated multi-format analysis
-worker intentionally requires Linux. Use an appropriately configured Linux or WSL
-environment for bounded file previews, with the reviewed dependencies and assets.
-Actual Windows execution, desktop setup, and tunnel registration are not verified
-in this release; local HTTP tests were run on Linux.
+Windows-native local preview.3 supports verified synthetic UTF-8 text, Markdown, CSV, TSV and source-text aliases using the same staged streaming worker up to 32 MiB. It uses bounded buffers, table limits, one worker at a time, and a 22-second parent timeout; POSIX OS memory/CPU limits are not available on Windows. No binary or compressed document, PDF, image, audio or video parser is exposed in the Windows route. Use Linux/WSL for the broader bounded parser set. See the Windows compatibility workflow for runner results; installing and registering on the user's Windows computer is a separate unverified step.
 
 The live Claude aggregate review and explicit approval flow remain on the separate
 private Render service. There is no paid-provider dispatch tool in this local MCP.
