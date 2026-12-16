@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
 from cloud_tools import rpc as demo_rpc, NUMBER
 
-VERSION = "6.0.0-cloud-preview.6.2"
+VERSION = "6.0.0-cloud-preview.6.3"
 BASE = "https://ask-claude-cloud-preview-2026.onrender.com"
 LIVE = os.getenv("CLOUD_CLAUDE_LIVE", "") == "approved"
 MODEL = os.getenv("CLAUDE_MODEL", "").strip()
@@ -192,7 +192,7 @@ def export_report(ref):
             result.update(formats=["JSON","CSV","HTML","XLSX","DOCX","PDF"],download_page=BASE+"/private-report/"+ref,download_expires_in=max(0,int(task["expiry"]-time.monotonic())))
         return result
 def bridge_status():
-    return {"version":VERSION,"transport":"secure tunnel required","data":"synthetic only","live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
+    return {"version":VERSION,"transport":"secure tunnel required","data":("synthetic comparisons; public non-confidential file analysis only" if cloud_files.public_enabled() else "synthetic only"),"live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
 def next_inputs(report_ref,batch):
     with LOCK:
         task=get(report_ref)
@@ -233,9 +233,9 @@ CALLS["export_report"]=export_report_tool
 def file_enabled():
     return os.getenv("CLOUD_FILE_PREVIEW")=="approved"
 def file_capabilities(): return cloud_files.capabilities()
-def file_upload_start(synthetic): return cloud_files.start_upload(synthetic)
+def file_upload_start(synthetic,public_data=False): return cloud_files.start_upload(synthetic,public_data)
 def file_analysis_result(file_ref): return cloud_files.result(file_ref)
-def file_analyze_inline(format,data_base64,synthetic): return cloud_files.inline(format,data_base64,synthetic)
+def file_analyze_inline(format,data_base64,synthetic,public_data=False): return cloud_files.inline(format,data_base64,synthetic,public_data)
 def file_preview_claude(file_ref):
     metrics=cloud_files.safe_metrics(file_ref)
     return ask_claude("Synthetic document metadata only. Review these aggregate metrics for apparent limitations; do not infer document contents: "+json.dumps(metrics,sort_keys=True),True)
@@ -264,6 +264,11 @@ def rpc(message):
                     t["description"]="Get next sequential synthetic aggregate batch; no external call."
                     t["annotations"]["readOnlyHint"]=False
                 if t["name"]=="export_report":t["description"]="Return JSON/CSV and authenticated expiring download page for HTML, XLSX, DOCX, PDF."
+        if cloud_files.public_enabled():
+            for t in available:
+                if t["name"] in ("file_upload_start","file_analyze_inline"):
+                    t["inputSchema"]["properties"]["public_data"]=B
+                    t["description"]="Synthetic files, or explicitly attested public non-confidential files (synthetic=false, public_data=true). No personal data; no Claude send."
         return {"jsonrpc":"2.0","id":ident,"result":{"tools":available}}
     if method=="initialize":
         r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r

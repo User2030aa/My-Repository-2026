@@ -65,6 +65,24 @@ class FileTests(unittest.TestCase):
             p.file_preview_claude(ref)
             prompt,flag=ask.call_args.args;self.assertTrue(flag);self.assertNotIn("SYNTHETIC ONLY",prompt);self.assertNotIn("excerpt",prompt);self.assertNotIn("sha256",prompt)
         self.assertNotIn("raw",f.STATE[ref])
+    def test_public_scope_separate_attestation_and_no_claude(self):
+        data=base64.b64encode(b"Public domain fixture, no private information").decode()
+        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"disabled"}):
+            with self.assertRaises(ValueError):f.inline("txt",data,False,True)
+        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"approved"}),patch.object(p,"ask_claude") as send:
+            for synthetic,public in [(False,False),(True,True)]:
+                with self.assertRaises(ValueError):f.inline("txt",data,synthetic,public)
+            r=f.inline("txt",data,False,True);self.assertEqual(r["data_scope"],"public_nonconfidential");self.assertFalse(r["synthetic_only"])
+            ref=f.start_upload(False,True)["file_ref"];csrf=f.pending(ref)
+            prefix=(b"--xyz\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\n"+csrf.encode()+b"\r\n--xyz\r\n")
+            suffix=b"\r\n--xyz\r\nContent-Disposition: form-data; name=\"file\"; filename=\"public.txt\"\r\nContent-Type: text/plain\r\n\r\nPUBLIC TEST\r\n--xyz--\r\n"
+            bad=prefix+b'Content-Disposition: form-data; name="synthetic"\r\n\r\nyes'+suffix
+            with self.assertRaises(ValueError):f.upload(ref,csrf,"multipart/form-data; boundary=xyz",bad)
+            good=prefix+b'Content-Disposition: form-data; name="public_data"\r\n\r\nyes'+suffix
+            self.assertEqual(f.upload(ref,csrf,"multipart/form-data; boundary=xyz",good)["status"],"completed")
+            self.assertFalse(f.result(ref)["result"]["synthetic_only"])
+            with self.assertRaises(ValueError):p.file_preview_claude(ref)
+            send.assert_not_called()
     def test_private_feature_gate(self):
         req={"jsonrpc":"2.0","id":1,"method":"tools/list"}
         call={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"file_capabilities","arguments":{}}}
