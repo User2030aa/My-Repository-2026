@@ -1,11 +1,25 @@
 import hashlib
+import io
+import csv
 import tempfile
 import unittest
 from pathlib import Path
-from v7_file_engine import inventory, csv_reference
+from v7_file_engine import inventory, csv_reference, stream_summary
 from v7_verification import reconcile
 
 class FileEngineTests(unittest.TestCase):
+    def test_stream_bounded_text_and_table(self):
+        raw="أهلاً\r\nworld\rnext".encode()
+        result=stream_summary(io.BytesIO(raw),"txt")
+        self.assertEqual(result["analysis"]["lines"],3)
+        self.assertEqual(result["analysis"]["words"],3)
+        self.assertEqual(result["sha256"],hashlib.sha256(raw).hexdigest())
+        table=stream_summary(io.BytesIO(b"amount\tvat\n100\t15\n200\t30\n"),"tsv")
+        self.assertEqual(table["analysis"]["numeric_columns"][0]["sum"],"300")
+        for bad in (b'a,b\n"x\ny",1\n',b'a,b\n1\n',b'x\n'+b'a'*65537):
+            with self.assertRaises((ValueError,csv.Error)):
+                stream_summary(io.BytesIO(bad),"csv")
+
     def test_inventory_and_reconciliation(self):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / "sample.csv"
