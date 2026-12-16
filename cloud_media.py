@@ -73,6 +73,9 @@ def ffmpeg(raw,ext,opts,allow_empty=False):
         raise ValueError("unsupported media or decode failure")
     return p.stdout
 
+def speech_enabled():
+    return os.getenv("CLOUD_SPEECH_PREVIEW")=="approved"
+
 def transcript_pcm(pcm):
     import numpy as np
     if len(pcm)%2 or len(pcm)>MAX_SECONDS*16000*2:raise ValueError("audio sample limit")
@@ -81,6 +84,8 @@ def transcript_pcm(pcm):
     seconds=round(len(samples)/16000,3)
     if len(samples)<8000 or float(np.max(np.abs(samples)))<0.005:
         return {"transcription":False,"transcript_reason":"silence or very short clip","audio_seconds_analyzed":seconds}
+    if not speech_enabled():
+        return {"transcription":False,"transcript_reason":"speech transcription disabled on constrained cloud instance","audio_seconds_analyzed":seconds,"audio_peak":round(float(np.max(np.abs(samples))),4)}
     from pywhispercpp.model import Model
     # Explicit reviewed local model location; no auto-downloading or remote API.
     model=Model(str(asset("ggml-tiny-q5_1.bin")),n_threads=1,language="auto",context_params={"use_gpu":False},
