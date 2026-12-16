@@ -4,7 +4,8 @@ from decimal import Decimal
 from email.parser import BytesParser
 from email.policy import default
 
-VERSION = "6.0.0-cloud-preview.2"
+from shared_v6 import TOOLS as V6_TOOLS, call as v6_call, HANDLERS as V6_HANDLERS
+VERSION = "6.0.0-cloud-preview.3"
 MAX_FILE = 65536
 MAX_BODY = MAX_FILE + 4096
 NUMBER = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,2})?\Z")
@@ -58,6 +59,8 @@ TOOLS = [
     {"name": "demo_csv_analysis", "description": "Calculate rejection rate for the fixed public synthetic sample (100,10;200,20;300,0). No uploads or external calls.", "inputSchema": {"type":"object","properties":{},"additionalProperties":False}, "annotations":{"readOnlyHint":True,"destructiveHint":False,"openWorldHint":False}}
 ]
 
+TOOLS += V6_TOOLS
+
 def rpc(message):
     if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
         return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}}
@@ -89,7 +92,10 @@ def rpc(message):
             value = {"version":VERSION,"scope":"public synthetic demo","claude_call":False}
         elif params.get("name") == "demo_csv_analysis":
             value = analyze_csv(SAMPLE)
+        elif params.get("name") in V6_HANDLERS:
+            value = v6_call(params["name"], params.get("arguments", {}))
         else:
             return err(-32602, "Unknown tool")
         return ok({"content":[{"type":"text","text":json.dumps(value)}],"isError":False})
     return err(-32601, "Method not found")
+

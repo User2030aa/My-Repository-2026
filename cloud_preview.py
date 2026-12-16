@@ -3,6 +3,7 @@ import os, json, html, secrets, hmac, time, threading, base64, urllib.request, u
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from cloud_tools import VERSION, MAX_BODY, analyze_csv, extract_upload, rpc
+from shared_v6 import report as shared_report, scope as shared_scope
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
@@ -62,6 +63,11 @@ class Handler(BaseHTTPRequestHandler):
         return '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ask Claude Cloud Preview 6</title><style>body{font-family:system-ui;max-width:640px;margin:40px auto;padding:16px;line-height:1.8}button{padding:12px}pre{white-space:pre-wrap}</style><h1>اختبار الاتصال السحابي</h1>' + body + '</html>'
 
     def do_GET(self):
+        if self.path == "/v6-demo":
+            if not self.authorized():
+                return
+            self.send_page(200, self.page('<h2>لوحة الإصدار السادس</h2><p>حسابات اصطناعية فقط، دون إرسال إلى Claude أو تخزين بيانات.</p><pre dir="ltr">' + html.escape(json.dumps(shared_report(), ensure_ascii=False, indent=2)) + '</pre><p><a href="/">العودة</a></p>'))
+            return
         if self.path == "/mcp":
             self.send_page(405, "POST JSON-RPC only", "text/plain")
             return
@@ -86,7 +92,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_page(429, "Too many pending previews", "text/plain")
                 return
             PENDING[token] = now + 300
-        self.send_page(200, self.page('<p>معاينة سحابية تجريبية. لا تستخدم بيانات المرضى أو بيانات العمل. <a href="/csv">تحليل CSV رقمي اصطناعي</a></p><p>النص الوحيد المسموح بإرساله إلى Claude:</p><pre dir="ltr">' + html.escape(PROMPT) + '</pre><form method="post" action="/confirm"><input type="hidden" name="token" value="' + token + '"><button name="approve" value="yes">أوافق على إرسال النص المحدد (قد تُحتسب تكلفة API)</button></form>'))
+        self.send_page(200, self.page('<p>معاينة سحابية تجريبية. لا تستخدم بيانات المرضى أو بيانات العمل. <a href="/csv">تحليل CSV رقمي اصطناعي</a> | <a href="/v6-demo">لوحة الإصدار السادس</a></p><p>النص الوحيد المسموح بإرساله إلى Claude:</p><pre dir="ltr">' + html.escape(PROMPT) + '</pre><form method="post" action="/confirm"><input type="hidden" name="token" value="' + token + '"><button name="approve" value="yes">أوافق على إرسال النص المحدد (قد تُحتسب تكلفة API)</button></form>'))
 
     def csv_form(self):
         if not self.authorized():
@@ -223,3 +229,4 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
+

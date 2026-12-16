@@ -64,10 +64,30 @@ class PreviewTests(unittest.TestCase):
         def call(method, params):
             return rpc({"jsonrpc":"2.0","id":1,"method":method,"params":params})
         self.assertEqual(call("initialize", {"protocolVersion":"2025-11-25"})["result"]["protocolVersion"], "2025-11-25")
-        self.assertEqual(len(call("tools/list", {})["result"]["tools"]), 2)
+        self.assertEqual(len(call("tools/list", {})["result"]["tools"]), 9)
         result = call("tools/call", {"name":"demo_csv_analysis","arguments":{}})
         self.assertIn("5.00", result["result"]["content"][0]["text"])
         self.assertIn("error", call("tools/call", {"name":"demo_csv_analysis","arguments":{"file":"private"}}))
+
+    def test_shared_v6_tools(self):
+        from cloud_tools import rpc
+        from shared_v6 import HANDLERS
+        for name in HANDLERS:
+            msg={"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":{}}}
+            self.assertFalse(rpc(msg)["result"]["isError"])
+            msg["params"]["arguments"]={"private":"not accepted"}
+            self.assertIn("error",rpc(msg))
+        from shared_v6 import reconciliation, rcm, score
+        self.assertEqual(reconciliation()["absolute"], "25.00")
+        self.assertEqual(rcm()["denial_pct"], "13.33")
+        self.assertEqual(score()["model_answers"], {})
+
+    def test_v6_dashboard_auth(self):
+        with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
+            self.assertEqual(self.request("GET", "/v6-demo")[0], 401)
+            status, body = self.request("GET", "/v6-demo", auth=self.auth)
+            self.assertEqual(status, 200)
+            self.assertIn("6.0.0-preview.3", body)
 
     def test_csv_route_requires_auth(self):
         with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
@@ -87,3 +107,4 @@ class PreviewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
