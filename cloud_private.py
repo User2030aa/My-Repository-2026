@@ -2,6 +2,7 @@
 Synthetic numeric data only; private review requires browser approval; provider disabled by default.
 """
 import csv, io, json, os, re, secrets, hashlib, threading, time, urllib.request
+import cloud_files
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
@@ -189,15 +190,34 @@ TOOLS=DEMOS+[
 ]
 CALLS={f.__name__:f for f in (bridge_status,blind_inputs,prepare_round,preview_files,confirm_round,review_files,next_inputs,ask_claude)}
 CALLS["export_report"]=export_report_tool
+def file_enabled():
+    return os.getenv("CLOUD_FILE_PREVIEW")=="approved"
+def file_capabilities(): return cloud_files.capabilities()
+def file_upload_start(synthetic): return cloud_files.start_upload(synthetic)
+def file_analysis_result(file_ref): return cloud_files.result(file_ref)
+def file_analyze_inline(format,data_base64,synthetic): return cloud_files.inline(format,data_base64,synthetic)
+def file_preview_claude(file_ref):
+    metrics=cloud_files.safe_metrics(file_ref)
+    return ask_claude("Synthetic document metadata only. Review these aggregate metrics for apparent limitations; do not infer document contents: "+json.dumps(metrics,sort_keys=True),True)
+FILE_CALLS={f.__name__:f for f in (file_capabilities,file_upload_start,file_analysis_result,file_analyze_inline,file_preview_claude)}
+FILE_TOOLS=[
+    schema("file_capabilities","List synthetic file formats and limits; no external calls.",{},[]),
+    schema("file_upload_start","Prepare authenticated one-use browser upload for one synthetic file; no original file to Claude.",{"synthetic":B},["synthetic"]),
+    schema("file_analysis_result","Read temporary synthetic file analysis by reference.",{"file_ref":S},["file_ref"]),
+    schema("file_analyze_inline","Analyze small synthetic file encoded in base64; no file URLs, no Claude.",{"format":S,"data_base64":S,"synthetic":B},["format","data_base64","synthetic"]),
+    schema("file_preview_claude","Prepare browser consent preview using only aggregate synthetic file metrics, never original bytes or excerpts.",{"file_ref":S},["file_ref"]),
+]
+for tool in FILE_TOOLS:
+    tool["annotations"]["readOnlyHint"]=tool["name"] in ("file_capabilities","file_analysis_result")
 def rpc(message):
     if not isinstance(message,dict): return demo_rpc(message)
     method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
-    if method=="tools/list": return {"jsonrpc":"2.0","id":ident,"result":{"tools":TOOLS}}
+    if method=="tools/list": return {"jsonrpc":"2.0","id":ident,"result":{"tools":TOOLS+(FILE_TOOLS if file_enabled() else [])}}
     if method=="initialize":
         r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r
     if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
     try:
-        f=CALLS[p["name"]]; args=p.get("arguments",{})
+        name=p["name"]; f=(FILE_CALLS[name] if file_enabled() and name in FILE_CALLS else CALLS[name]); args=p.get("arguments",{})
         if not isinstance(args,dict): raise ValueError()
         value=f(**args); bad=False
     except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError):

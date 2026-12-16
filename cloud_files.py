@@ -1,0 +1,273 @@
+"""Synthetic-only file preview. No file paths, URLs, persistent files, or model calls."""
+import base64, csv, hashlib, io, json, math, os, re, secrets, subprocess, sys, threading, time, zipfile
+from decimal import Decimal, InvalidOperation
+from email.parser import BytesParser
+from email.policy import default
+from pathlib import PurePosixPath
+from xml.etree import ElementTree as ET
+
+MAX_BYTES=1024*1024
+MAX_INLINE=96*1024
+MAX_ZIP_BYTES=8*1024*1024
+MAX_TEXT=2500
+MAX_CELLS=10000
+TTL=600
+KINDS={
+ "csv":"Delimited table","tsv":"Tab-delimited table","txt":"Plain text","md":"Markdown as text",
+ "json":"Structured JSON","xml":"XML structure","xlsx":"Excel workbook","xls":"Legacy Excel workbook",
+ "docx":"Word document","pptx":"PowerPoint presentation","odt":"OpenDocument text",
+ "ods":"OpenDocument spreadsheet","odp":"OpenDocument presentation","pdf":"Text-based PDF",
+ "png":"Image statistics","jpg":"Image statistics","jpeg":"Image statistics","webp":"Image statistics",
+ "gif":"Image statistics (first frame)","bmp":"Image statistics","tif":"Image statistics (first frame)",
+ "tiff":"Image statistics (first frame)","wav":"Audio metadata only"}
+STATE={}
+LOCK=threading.RLock()
+SLOTS=threading.BoundedSemaphore(1)
+
+def capabilities():
+    return {"synthetic_only":True,"formats":KINDS,"max_upload_bytes":MAX_BYTES,"max_inline_bytes":MAX_INLINE,
+            "ttl_seconds":TTL,"cloud_provider_calls":0,"raw_retention":False,
+            "limitations":["No OCR, visual interpretation, audio transcription, or video analysis",
+              "No password-protected documents, macros, embedded objects, executables, archives, legacy DOC/PPT",
+              "Office formulas are not executed; cached values only",
+              "Text output capped; no reading external links or Windows paths",
+              "Do not upload patient, employee, business confidential, or other real private data"]}
+
+def clean_text(s):
+    return str(s)[:MAX_TEXT]
+
+def text_summary(s):
+    return {"characters":len(s),"lines":len(s.splitlines()),"words":len(s.split()),"excerpt":clean_text(s)}
+
+def xml_root(raw):
+    if re.search(br"<!\s*(DOCTYPE|ENTITY)\b",raw,re.I) or b"\x00" in raw: raise ValueError("XML declarations/entities and UTF-16 not allowed")
+    root=ET.fromstring(raw)
+    if sum(1 for _ in root.iter())>MAX_CELLS: raise ValueError("XML node limit")
+    return root
+
+def lname(tag): return tag.rsplit("}",1)[-1]
+def doc_text(root):
+    return "\n".join(" ".join((t.text or "") for t in e.iter() if lname(t.tag) in ("t","span")) or "".join(e.itertext()) for e in root.iter() if lname(e.tag) in ("p","h"))
+
+def table_summary(rows):
+    counts=[]; total=[]; nonempty=[]; n=0; width=0; seen=0; first=[]
+    for row in rows:
+        row=list(row)
+        n+=1; width=max(width,len(row));seen+=len(row)
+        if seen>MAX_CELLS or n>2000 or width>256: raise ValueError("table size")
+        if n==1:first=[clean_text(x)[:100] for x in row][:30]
+        while len(counts)<len(row):counts.append(0);total.append(Decimal(0));nonempty.append(0)
+        for i,value in enumerate(row):
+            x=str(value).strip() if value is not None else ""
+            if not x: continue
+            nonempty[i]+=1
+            if not re.fullmatch(r"[+-]?[0-9]{1,14}(?:\.[0-9]{1,8})?",x):continue
+            counts[i]+=1;total[i]+=Decimal(x)
+    return {"rows":n,"columns":width,"first_row":first,
+            "numeric_columns":[{"column":i+1,"numeric_count":counts[i],"nonempty":nonempty[i],"sum":str(total[i])} for i in range(len(counts)) if counts[i]][:30]}
+
+def archive(raw):
+    z=zipfile.ZipFile(io.BytesIO(raw))
+    items=z.infolist()
+    if len(items)>160 or sum(i.file_size for i in items)>MAX_ZIP_BYTES: z.close();raise ValueError("archive limits")
+    names=set()
+    for i in items:
+        p=PurePosixPath(i.filename)
+        if i.filename in names or p.is_absolute() or ".." in p.parts or "\\" in i.filename or i.flag_bits&1 or i.file_size>MAX_ZIP_BYTES:
+            z.close();raise ValueError("archive safety")
+        low=i.filename.lower()
+        if any(x in low for x in ("vbaproject","/embeddings/","/activex/","/externallinks/","object ")):
+            z.close();raise ValueError("active or embedded content")
+        names.add(i.filename)
+    # Block all external relationships rather than dereferencing them.
+    for name in names:
+        if name.endswith(".rels"):
+            if any(e.attrib.get("TargetMode","").lower()=="external" for e in xml_root(z.read(name)).iter()):
+                z.close();raise ValueError("external relationship")
+    return z,names
+
+def office(raw,ext):
+    with archive(raw)[0] as z:
+        names=set(z.namelist())
+        if ext=="xlsx":
+            if "xl/workbook.xml" not in names:raise ValueError("not XLSX")
+            ss=[]
+            if "xl/sharedStrings.xml" in names:
+                ss=["".join(t.text or "" for t in e.iter() if lname(t.tag)=="t") for e in xml_root(z.read("xl/sharedStrings.xml")) if lname(e.tag)=="si"]
+            sheets=[]
+            for name in sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml",n)):
+                if len(sheets)>=20:raise ValueError("sheet limit")
+                root=xml_root(z.read(name)); data=[]; formulas=0
+                for row in (e for e in root.iter() if lname(e.tag)=="row"):
+                    values=[]
+                    for cell in row:
+                        if lname(cell.tag)!="c":continue
+                        addr=cell.attrib.get("r","");m=re.match(r"[A-Z]{1,3}",addr)
+                        col=0
+                        if m:
+                            for c in m.group():col=col*26+ord(c)-64
+                        else: col=len(values)+1
+                        if not 1<=col<=256:raise ValueError("column limit")
+                        while len(values)<col: values.append(None)
+                        v=next((e.text for e in cell if lname(e.tag)=="v"),None)
+                        if any(lname(e.tag)=="f" for e in cell):formulas+=1
+                        if cell.attrib.get("t")=="s" and v is not None:v=ss[int(v)]
+                        elif cell.attrib.get("t")=="inlineStr":v="".join(e.text or "" for e in cell.iter() if lname(e.tag)=="t")
+                        values[col-1]=v
+                    data.append(values)
+                sheets.append({"sheet":len(sheets)+1,"formulas_not_executed":formulas,**table_summary(data)})
+            if not sheets:raise ValueError("no sheets")
+            return {"sheets":sheets,"sheet_count":len(sheets)}
+        if ext=="docx":
+            if "word/document.xml" not in names:raise ValueError("not DOCX")
+            root=xml_root(z.read("word/document.xml"));return {"paragraphs":sum(lname(e.tag)=="p" for e in root.iter()),**text_summary(doc_text(root))}
+        if ext=="pptx":
+            if "ppt/presentation.xml" not in names:raise ValueError("not PPTX")
+            slides=sorted(n for n in names if re.fullmatch(r"ppt/slides/slide[0-9]+\.xml",n))
+            if not 1<=len(slides)<=40:raise ValueError("slides")
+            return {"slides":len(slides),**text_summary("\n".join(doc_text(xml_root(z.read(n))) for n in slides))}
+        if "content.xml" not in names or "mimetype" not in names:raise ValueError("not OpenDocument")
+        expected={"odt":"text","ods":"spreadsheet","odp":"presentation"}[ext]
+        if z.read("mimetype").decode()!="application/vnd.oasis.opendocument."+expected:raise ValueError("type")
+        root=xml_root(z.read("content.xml"))
+        # ODS summary uses materialized row elements only. Repeated cells/rows are not expanded.
+        if ext=="ods":
+            return {"tables":sum(lname(e.tag)=="table" for e in root.iter()),"materialized_rows":sum(lname(e.tag)=="table-row" for e in root.iter()),"materialized_cells":sum(lname(e.tag)=="table-cell" for e in root.iter()),"repeated_cells_not_expanded":True,**text_summary(doc_text(root))}
+        return {"pages":sum(lname(e.tag)=="page" for e in root.iter()),**text_summary(doc_text(root))}
+
+def analyze(ext,raw):
+    if ext not in KINDS or not 0<len(raw)<=MAX_BYTES:raise ValueError("size or format")
+    if ext in ("csv","tsv"):
+        s=raw.decode("utf-8-sig");result=table_summary(csv.reader(io.StringIO(s),delimiter="\t" if ext=="tsv" else ",",strict=True))
+    elif ext in ("txt","md"):
+        s=raw.decode("utf-8-sig");result=text_summary(s)
+    elif ext=="json":
+        value=json.loads(raw.decode("utf-8-sig")); stack=[(value,0)]; nodes=0; depth=0
+        while stack:
+            x,d=stack.pop();nodes+=1;depth=max(depth,d)
+            if depth>32 or nodes>MAX_CELLS:raise ValueError("JSON limits")
+            if isinstance(x,dict):stack.extend((v,d+1) for v in x.values())
+            elif isinstance(x,list):stack.extend((v,d+1) for v in x)
+        result={"root_type":type(value).__name__,"nodes":nodes,"depth":depth,"excerpt":clean_text(json.dumps(value,ensure_ascii=False))}
+    elif ext=="xml":
+        root=xml_root(raw);result={"elements":sum(1 for _ in root.iter()),"root":clean_text(lname(root.tag)),"excerpt":clean_text(" ".join(root.itertext()))}
+    elif ext in ("xlsx","docx","pptx","odt","ods","odp"):
+        result=office(raw,ext)
+    elif ext=="xls":
+        import xlrd
+        wb=xlrd.open_workbook(file_contents=raw,on_demand=True,logfile=io.StringIO())
+        try:
+            if wb.nsheets>20:raise ValueError("sheet limit")
+            result={"sheet_count":wb.nsheets,"sheets":[]}
+            for idx in range(wb.nsheets):
+                sh=wb.sheet_by_index(idx)
+                if sh.nrows*sh.ncols>MAX_CELLS:raise ValueError("cells")
+                result["sheets"].append({"sheet":idx+1,**table_summary(sh.row_values(n) for n in range(sh.nrows))})
+        finally:wb.release_resources()
+    elif ext=="pdf":
+        from pypdf import PdfReader
+        if not raw.startswith(b"%PDF-"):raise ValueError("type")
+        reader=PdfReader(io.BytesIO(raw),strict=True)
+        if reader.is_encrypted or len(reader.pages)>30:raise ValueError("encrypted or large PDF")
+        pages=[page.extract_text() or "" for page in reader.pages]
+        result={"pages":len(pages),"ocr_performed":False,**text_summary("\n".join(pages))}
+    elif ext=="wav":
+        import wave
+        with wave.open(io.BytesIO(raw)) as w:
+            result={"channels":w.getnchannels(),"rate_hz":w.getframerate(),"duration_seconds":round(w.getnframes()/w.getframerate(),3),"transcription":False}
+    else:
+        from PIL import Image, ImageStat
+        Image.MAX_IMAGE_PIXELS=4_000_000
+        allowed={"jpg":"JPEG","jpeg":"JPEG","png":"PNG","webp":"WEBP","gif":"GIF","bmp":"BMP","tif":"TIFF","tiff":"TIFF"}
+        with Image.open(io.BytesIO(raw)) as im:
+            if im.format!=allowed[ext] or im.width*im.height>4_000_000:raise ValueError("image format or size")
+            frames=getattr(im,"n_frames",1)
+            im.seek(0); rgb=im.convert("RGB")
+            result={"width":im.width,"height":im.height,"frames":frames,"first_frame_rgb_mean":[round(x,2) for x in ImageStat.Stat(rgb).mean],"ocr_performed":False}
+    return {"format":ext,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"synthetic_only":True,"analysis":result,"external_calls":0}
+
+def bounded_analyze(ext,raw):
+    if ext not in KINDS or not 0<len(raw)<=MAX_BYTES:raise ValueError("size or type")
+    if not SLOTS.acquire(blocking=False):raise ValueError("busy")
+    try:
+        # Pass bytes via stdin, not argv, logs, paths, or environment. No cloud keys in worker.
+        env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
+        r=subprocess.run([sys.executable,"-I",os.path.abspath(__file__),ext],input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=12,check=False)
+        if r.returncode or len(r.stdout)>64*1024:raise ValueError("analysis rejected or resource limit")
+        return json.loads(r.stdout)
+    except (subprocess.TimeoutExpired,OSError,ValueError):raise ValueError("File rejected or exceeds supported limits") from None
+    finally:SLOTS.release()
+
+def prune():
+    now=time.monotonic()
+    for ref in list(STATE):
+        if STATE[ref]["expires"]<=now: STATE.pop(ref)
+
+def start_upload(synthetic):
+    if synthetic is not True:raise ValueError("synthetic confirmation required")
+    with LOCK:
+        prune()
+        if len(STATE)>=32:raise ValueError("Too many requests")
+        ref=secrets.token_urlsafe(24)
+        STATE[ref]={"status":"pending","csrf":secrets.token_urlsafe(24),"expires":time.monotonic()+TTL}
+        return {"file_ref":ref,"upload_url":"https://ask-claude-cloud-preview-2026.onrender.com/file-upload/"+ref,"expires_in":TTL,"synthetic_only":True}
+def pending(ref):
+    with LOCK:
+        prune(); t=STATE.get(ref)
+        if not t or t["status"]!="pending":raise ValueError("Invalid or expired upload")
+        return t["csrf"]
+
+def upload(ref,csrf,content_type,body):
+    if len(body)>MAX_BYTES+8192 or len(content_type)>200 or "\r" in content_type or "\n" in content_type:raise ValueError("body")
+    msg=BytesParser(policy=default).parsebytes(b"Content-Type: "+content_type.encode("ascii")+b"\r\nMIME-Version: 1.0\r\n\r\n"+body)
+    if not msg.is_multipart() or msg.get_content_type()!="multipart/form-data":raise ValueError("multipart")
+    fields={}; ext=None
+    for part in msg.iter_parts():
+        name=part.get_param("name",header="content-disposition")
+        if part.is_multipart() or name not in ("csrf","file","synthetic") or name in fields:raise ValueError("field")
+        fields[name]=part.get_payload(decode=True)
+        if name=="file":
+            filename=part.get_filename() or ""
+            ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
+    if set(fields)!={"csrf","file","synthetic"} or fields["synthetic"]!=b"yes" or fields["csrf"].decode("ascii")!=csrf:raise ValueError("consent")
+    with LOCK:
+        if not secrets.compare_digest(pending(ref),csrf):raise ValueError("token")
+        STATE[ref]["status"]="processing"
+    try: result=bounded_analyze(ext,fields["file"])
+    except ValueError:
+        with LOCK:STATE.pop(ref,None)
+        raise
+    with LOCK:
+        if ref not in STATE:raise ValueError("Expired")
+        STATE[ref]={"status":"completed","result":result,"expires":time.monotonic()+TTL}
+    return {"file_ref":ref,"status":"completed","format":ext}
+
+def result(ref):
+    with LOCK:
+        prune()
+        if ref not in STATE:raise ValueError("Unknown/expired")
+        t=STATE[ref]
+        return {"file_ref":ref,"status":t["status"],**({"result":t["result"]} if "result" in t else {})}
+
+def inline(ext,data_base64,synthetic):
+    if synthetic is not True or len(data_base64)>MAX_INLINE*4//3+8:raise ValueError("synthetic or inline size")
+    data=base64.b64decode(data_base64,validate=True)
+    if len(data)>MAX_INLINE:raise ValueError("inline size")
+    return bounded_analyze(ext.lower(),data)
+
+def safe_metrics(ref):
+    r=result(ref)
+    if r["status"]!="completed":raise ValueError("Not completed")
+    v=r["result"]; a=v["analysis"]
+    # Whitelist aggregate metrics only. Never send file bytes, names, excerpts, hashes, keys or row values.
+    allowed=("characters","lines","words","rows","columns","sheet_count","paragraphs","slides","pages","elements","nodes","depth","width","height","frames","channels","rate_hz","duration_seconds","tables","materialized_rows","materialized_cells")
+    return {"format":v["format"],"bytes":v["bytes"],"metrics":{k:a[k] for k in allowed if type(a.get(k)) in (int,float)}}
+
+if __name__=="__main__":
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS,(256*1024*1024,256*1024*1024))
+        resource.setrlimit(resource.RLIMIT_CPU,(6,7))
+        data=sys.stdin.buffer.read(MAX_BYTES+1)
+        print(json.dumps(analyze(sys.argv[1],data),ensure_ascii=False,allow_nan=False))
+    except Exception:sys.exit(2)

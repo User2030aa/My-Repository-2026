@@ -6,6 +6,7 @@ from cloud_tools import VERSION, MAX_BODY, analyze_csv, extract_upload, rpc
 from shared_v6 import report as shared_report, scope as shared_scope
 import cloud_private
 import cloud_tunnel
+import cloud_files
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
@@ -89,7 +90,27 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(200,self.page(body))
         except (UnicodeError,ValueError,KeyError):
             self.send_page(400,"Invalid or expired approval","text/plain")
+    def file_upload(self,submit=False):
+        if os.getenv("CLOUD_PRIVATE_LOOPBACK")!="enabled" or not cloud_private.file_enabled():
+            self.send_page(404,"Not found","text/plain");return
+        if not self.authorized():return
+        ref=self.path.removeprefix("/file-upload/")
+        if not ref or "/" in ref or "?" in ref: self.send_page(404,"Not found","text/plain");return
+        try:
+            csrf=cloud_files.pending(ref)
+            if submit:
+                length=int(self.headers.get("Content-Length","0"))
+                if not 0<length<=cloud_files.MAX_BYTES+8192:raise ValueError()
+                result=cloud_files.upload(ref,csrf,self.headers.get("Content-Type",""),self.rfile.read(length))
+                self.send_page(200,self.page("<h2>تم تحليل الملف الاصطناعي</h2><pre>"+html.escape(json.dumps(result))+"</pre><p>ارجع إلى ChatGPT لاسترجاع النتائج. لم يُرسل الملف إلى Claude.</p>"));return
+            suffixes=",".join("."+x for x in cloud_files.KINDS)
+            body='<h2>تحليل ملف اصطناعي فقط</h2><p>الحد الأقصى 1 MB. ممنوع ملفات المرضى أو معلومات العمل الحقيقية. يعالج Render الملف مؤقتاً، دون إرساله إلى Claude.</p><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'+csrf+'"><input type="file" name="file" accept="'+suffixes+'" required><p><label><input type="checkbox" name="synthetic" value="yes" required> أؤكد أن الملف اصطناعي بالكامل ولا يحتوي على بيانات خاصة.</label></p><button>تحليل الملف</button></form>'
+            self.send_page(200,self.page(body))
+        except (ValueError,UnicodeError,KeyError,TypeError):
+            self.send_page(400,"Invalid, expired, or unsupported synthetic file","text/plain")
     def do_GET(self):
+        if self.path.startswith("/file-upload/"):
+            self.file_upload();return
         if self.path.startswith("/private-review/"):
             self.private_review();return
         if self.path == "/v6-demo":
@@ -182,6 +203,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global LAST_CALL
+        if self.path.startswith("/file-upload/"):
+            self.file_upload(submit=True);return
         if self.path.startswith("/private-review/"):
             self.private_review(submit=True);return
         if self.path == "/mcp":
