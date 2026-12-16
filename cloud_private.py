@@ -250,12 +250,55 @@ FILE_TOOLS=[
 ]
 for tool in FILE_TOOLS:
     tool["annotations"]["readOnlyHint"]=tool["name"] in ("file_capabilities","file_analysis_result")
+def v7_prepare_review(transfer_ref,chatgpt):
+    predictions=v7.review_totals(chatgpt)
+    inputs=v7.review_inputs(transfer_ref)
+    prompt=("Synthetic aggregate arithmetic only. Sum each column across the two buckets. "
+            "Return only a JSON object with amount and vat as decimal strings. Buckets: "
+            +json.dumps(inputs["groups"],sort_keys=True))
+    # Existing browser approval, credit gate, one-use hash and no-retry flow.
+    preview_result=ask_claude(prompt,True)
+    with LOCK:
+        task=get(preview_result["report_ref"])
+        task["v7_review"]={"reference":inputs["reference"],"chatgpt":predictions,
+                           "file_sha256":inputs["sha256"]}
+    return preview_result
+
+def v7_confirm_review(report_ref,preview_sha256):
+    with LOCK:
+        task=get(report_ref)
+        if "v7_review" not in task:
+            raise ValueError("Not a V7 review")
+        result=confirm(report_ref,preview_sha256)
+        if result["status"]!="completed":
+            return result
+        parsed,state=parse_review_answer(result.pop("claude_response"))
+        result["claude_parse_status"]=state
+        try:
+            claude=v7.review_totals(parsed)
+        except ValueError:
+            result["claude_parse_status"]="invalid"
+            result["verification_status"]="unverified"
+            return result
+        review=task["v7_review"]
+        result["verification"]=v7.reconcile(review["chatgpt"],claude,review["reference"])
+        result["model_result_provenance"]={"chatgpt":"caller_supplied","claude":"approved_provider_response"}
+        result["file_sha256"]=review["file_sha256"]
+        return result
+
+V7_REVIEW_CALLS={"v7_prepare_review":v7_prepare_review,"v7_confirm_review":v7_confirm_review}
+V7_REVIEW_TOOLS=[
+    v7.schema("v7_prepare_review","Preview synthetic numeric aggregate review; browser approval required, no send.",
+              {**v7.REF,"chatgpt":v7.TOTALS}),
+    v7.schema("v7_confirm_review","Retrieve approved review and compare with Python; no send.",CHECK)
+]
+V7_REVIEW_TOOLS[1]["annotations"]["readOnlyHint"]=True
 def rpc(message):
     if not isinstance(message,dict): return demo_rpc(message)
     method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
     if method=="tools/list":
         import copy
-        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS if v7.enabled() else []))
+        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS+V7_REVIEW_TOOLS if v7.enabled() else []))
         if parity_enabled():
             for t in available:
                 if t["name"] in ("blind_inputs","preview_files"):
@@ -276,7 +319,9 @@ def rpc(message):
     if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
     try:
         name=p["name"]
-        if v7.enabled() and name in v7.CALLS:
+        if v7.enabled() and name in V7_REVIEW_CALLS:
+            f=V7_REVIEW_CALLS[name]
+        elif v7.enabled() and name in v7.CALLS:
             f=v7.CALLS[name]
         else:
             f=FILE_CALLS[name] if file_enabled() and name in FILE_CALLS else CALLS[name]
