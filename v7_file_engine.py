@@ -99,9 +99,14 @@ def stream_summary(binary, format):
 if __name__ == "__main__":
     try:
         # Worker gets only stdin, an extension argument, and no provider keys.
-        import resource
-        resource.setrlimit(resource.RLIMIT_AS, (128*1024*1024,128*1024*1024))
-        resource.setrlimit(resource.RLIMIT_CPU, (15,15))
+        if sys.platform.startswith("linux"):
+            import resource
+            resource.setrlimit(resource.RLIMIT_AS, (128*1024*1024,128*1024*1024))
+            resource.setrlimit(resource.RLIMIT_CPU, (15,15))
+        elif sys.platform!="win32":
+            raise ValueError("unsupported streaming worker platform")
+        # Windows uses only the fixed-buffer text/table parser and the parent
+        # process timeout; no compressed/binary/media parsers or POSIX rlimits.
         getcontext().prec=40
         print(json.dumps(stream_summary(sys.stdin.buffer,sys.argv[1]),ensure_ascii=True))
     except (ValueError, OSError, ArithmeticError, csv.Error, IndexError):
