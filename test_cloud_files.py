@@ -40,7 +40,10 @@ def fixture(ext):
         return b.getvalue()
     return image({"png":"PNG","jpg":"JPEG","jpeg":"JPEG","webp":"WEBP","gif":"GIF","bmp":"BMP","tif":"TIFF","tiff":"TIFF"}[ext])
 class FileTests(unittest.TestCase):
-    def setUp(self):f.STATE.clear()
+    def setUp(self):
+        f.STATE.clear()
+        legacy=patch.dict(os.environ,{'CLOUD_V7_EXCHANGE':'disabled'})
+        legacy.start();self.addCleanup(legacy.stop)
     def test_all_formats(self):
         for ext in f.KINDS:
             with self.subTest(ext=ext):
