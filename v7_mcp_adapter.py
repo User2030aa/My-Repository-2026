@@ -45,10 +45,18 @@ def _get(ref):
 def v7_status():
     with LOCK:
         _prune()
-        return {"version":"7.0.0-dev", "enabled":enabled(), "synthetic_only":True,
+        return {"version":"7.0.0-preview.1", "enabled":enabled(), "synthetic_only":True,
                 "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
                 "ttl_seconds":TTL,"raw_provider_dispatch":False,
                 "requires_browser_approval":True,"active_transfers":len(STATE)}
+
+def v7_self_test():
+    """Pure synthetic arithmetic smoke test; no storage, API or network."""
+    fixture={"amount":"300","vat":"45"}
+    matched=reconcile(fixture,{"amount":"300.00","vat":"45.0"},fixture)["passed"]
+    detected=not reconcile({"amount":"299","vat":"45"},fixture,fixture)["passed"]
+    return {"passed":matched and detected,"matched_fixture":matched,
+            "detected_mismatch":detected,"external_calls":0,"scope":"synthetic_in_process"}
 
 def v7_upload_start(size, sha256, synthetic):
     if synthetic is not True or type(size) is not int or not 0 <= size <= QUOTA:
@@ -253,7 +261,7 @@ def v7_release_transfer(transfer_ref):
         del STATE[transfer_ref]
         return {"released":True}
 
-CALLS={f.__name__:f for f in (v7_status,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
+CALLS={f.__name__:f for f in (v7_status,v7_self_test,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
     v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_audio_result,v7_release_transfer)}
 S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
 REF={"transfer_ref":S}
@@ -261,10 +269,11 @@ TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","
 def schema(name,description,props):
     return {"name":name,"description":description,"inputSchema":{"type":"object",
         "properties":props,"required":list(props),"additionalProperties":False},
-        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result"},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_self_test","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result"},
                        "destructiveHint":name=="v7_release_transfer"}}
 TOOLS=[
     schema("v7_status","Private V7 synthetic staging status.",{}),
+    schema("v7_self_test","Run pure synthetic reconciliation smoke test without external calls.",{}),
     schema("v7_upload_start","Reserve temporary staging for synthetic data only.",{"size":I,"sha256":S,"synthetic":B}),
     schema("v7_upload_chunk","Append verified synthetic bytes; no provider transmission.",{**REF,"offset":I,"data_base64":S,"sha256":S}),
     schema("v7_resume_transfer","Read current offset.",REF),
