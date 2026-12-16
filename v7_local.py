@@ -1,0 +1,111 @@
+"""Standalone loopback V7 MCP for synthetic staging; never dispatches providers."""
+import argparse
+import csv
+import json
+import os
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import v7_mcp_adapter as v7
+
+VERSION="7.0.0-local-preview.1"
+MAX_BODY=150000
+# No cloud review, approval, provider, URL or arbitrary filesystem tools.
+LOCAL_TOOLS=v7.TOOLS
+LOCAL_CALLS=v7.CALLS
+
+def rpc(message):
+    if not isinstance(message,dict) or message.get("jsonrpc")!="2.0":
+        return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}}
+    if "id" not in message:
+        return None
+    ident=message["id"]
+    def ok(value):
+        return {"jsonrpc":"2.0","id":ident,"result":value}
+    def error(code,message):
+        return {"jsonrpc":"2.0","id":ident,"error":{"code":code,"message":message}}
+    params=message.get("params",{})
+    if not isinstance(params,dict):
+        return error(-32602,"Invalid params")
+    method=message.get("method")
+    if method=="initialize":
+        versions=("2025-03-26","2025-06-18","2025-11-25")
+        requested=params.get("protocolVersion")
+        return ok({"protocolVersion":requested if requested in versions else versions[-1],
+                   "serverInfo":{"name":"ask-claude-v7-local-synthetic","version":VERSION},
+                   "capabilities":{"tools":{"listChanged":False}}})
+    if method=="ping": return ok({})
+    if method=="tools/list": return ok({"tools":LOCAL_TOOLS})
+    if method!="tools/call": return error(-32601,"Method not found")
+    try:
+        name=params.get("name")
+        args=params.get("arguments",{})
+        if name not in LOCAL_CALLS or not isinstance(args,dict):
+            raise ValueError("Unsupported local operation")
+        if name=="v7_status":
+            value={**v7.v7_status(),"version":VERSION,"enabled":True,
+                   "transport":"loopback only; separate approved secure tunnel if configured",
+                   "live_provider_enabled":False}
+        else:
+            value=LOCAL_CALLS[name](**args)
+        bad=False
+    except (ValueError,TypeError,KeyError,OSError,ArithmeticError,csv.Error):
+        value={"error":"Invalid or unsupported synthetic local request"};bad=True
+    return ok({"content":[{"type":"text","text":json.dumps(value)}],"isError":bad})
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(15)
+    def local_host(self):
+        port=self.server.server_port
+        return self.headers.get("Host","").lower() in {"localhost","127.0.0.1",f"localhost:{port}",f"127.0.0.1:{port}"}
+    def do_GET(self):
+        if not self.local_host() or self.headers.get("Origin"):
+            self.send_error(403);return
+        if self.path=="/mcp":
+            self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers()
+        elif self.path=="/healthz":
+            body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":False}).encode()
+            self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        else:self.send_error(404)
+    def do_POST(self):
+        if not self.local_host() or self.headers.get("Origin"):
+            self.send_error(403);return
+        if self.path!="/mcp":
+            self.send_error(404);return
+        if self.headers.get_content_type()!="application/json" or self.headers.get("Transfer-Encoding"):
+            self.send_error(415);return
+        try:
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=MAX_BODY: raise ValueError()
+            data=self.rfile.read(size)
+            if len(data)!=size: raise ValueError()
+            result=rpc(json.loads(data))
+            body=json.dumps(result).encode() if result is not None else b""
+            self.send_response(200 if result is not None else 202)
+            self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)))
+            self.end_headers();self.wfile.write(body)
+        except (ValueError,RecursionError):self.send_error(400)
+
+def make_server(port=18765):
+    if not isinstance(port,int) or not 0<=port<=65535:
+        raise ValueError("Invalid port")
+    return ThreadingHTTPServer(("127.0.0.1",port),Handler)
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port",type=int,default=18765)
+    parser.add_argument("--self-test",action="store_true")
+    args=parser.parse_args()
+    if args.self_test:
+        result=v7.v7_self_test()
+        print(json.dumps({"version":VERSION,**result}))
+        return 0 if result["passed"] else 1
+    # Explicit standalone mode. No API credentials are read or used.
+    with make_server(args.port) as server:
+        print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
+        try:server.serve_forever()
+        except KeyboardInterrupt:pass
+    return 0
+if __name__=="__main__":
+    raise SystemExit(main())
