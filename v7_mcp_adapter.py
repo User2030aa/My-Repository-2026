@@ -1,0 +1,139 @@
+"""V7 synthetic staging for private MCP. No raw-file provider dispatch."""
+import base64
+import binascii
+import hashlib
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from pathlib import Path
+from v7_transfer import append_chunk, verify_transfer
+from v7_exchange import manifest
+from v7_file_engine import csv_reference
+from v7_verification import reconcile
+
+CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
+QUOTA = 32 * 1024 * 1024
+MAX_TRANSFERS = 8
+TTL = 600
+LOCK = threading.RLock()
+STATE = {}
+ROOT = tempfile.TemporaryDirectory(prefix="ask-claude-v7-")
+SHA = re.compile(r"[0-9a-f]{64}")
+def enabled():
+    return os.getenv("CLOUD_V7_EXCHANGE") == "approved"
+
+def _prune():
+    for ref, task in list(STATE.items()):
+        if task["expiry"] <= time.monotonic():
+            task["path"].unlink(missing_ok=True)
+            del STATE[ref]
+
+def _get(ref):
+    _prune()
+    if not isinstance(ref, str) or ref not in STATE:
+        raise ValueError("Unknown or expired transfer")
+    return STATE[ref]
+
+def v7_status():
+    with LOCK:
+        _prune()
+        return {"version":"7.0.0-dev", "enabled":enabled(), "synthetic_only":True,
+                "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
+                "ttl_seconds":TTL,"raw_provider_dispatch":False,
+                "requires_browser_approval":True,"active_transfers":len(STATE)}
+
+def v7_upload_start(size, sha256, synthetic):
+    if synthetic is not True or type(size) is not int or not 0 <= size <= QUOTA:
+        raise ValueError("Only bounded synthetic transfers")
+    if not isinstance(sha256,str) or not SHA.fullmatch(sha256):
+        raise ValueError("Invalid SHA-256")
+    with LOCK:
+        _prune()
+        if len(STATE) >= MAX_TRANSFERS or sum(t["size"] for t in STATE.values())+size > QUOTA:
+            raise ValueError("Staging quota exceeded")
+        ref=secrets.token_urlsafe(32)
+        path=Path(ROOT.name)/ref
+        path.touch(mode=0o600,exist_ok=False)
+        STATE[ref]={"path":path,"size":size,"sha":sha256,"offset":0,"verified":False,
+                    "expiry":time.monotonic()+TTL}
+        return {"transfer_ref":ref,"offset":0,"max_chunk_bytes":CHUNK}
+
+def v7_upload_chunk(transfer_ref, offset, data_base64, sha256):
+    if not isinstance(data_base64,str) or len(data_base64)>4*((CHUNK+2)//3):
+        raise ValueError("Chunk too large")
+    try:
+        raw=base64.b64decode(data_base64,validate=True)
+    except (binascii.Error,ValueError) as exc:
+        raise ValueError("Invalid base64") from exc
+    with LOCK:
+        t=_get(transfer_ref)
+        if t["verified"] or type(offset) is not int or offset!=t["offset"] or offset+len(raw)>t["size"]:
+            raise ValueError("Invalid offset or transfer state")
+        t["offset"]=append_chunk(t["path"],offset,raw,sha256,max_chunk=CHUNK)
+        t["expiry"]=time.monotonic()+TTL
+        return {"offset":t["offset"]}
+
+def v7_resume_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        return {"offset":t["offset"],"size":t["size"],"verified":t["verified"]}
+
+def v7_verify_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        t["verified"]=verify_transfer(t["path"],t["size"],t["sha"])
+        result={"verified":t["verified"],"external_sent":False}
+        if t["verified"]:
+            m=manifest(t["path"],"chatgpt","claude","synthetic")
+            # Internal filename is a bearer reference; never return it in a manifest.
+            m.pop("filename")
+            result["manifest"]=m
+        return result
+
+def _reference(transfer_ref):
+    t=_get(transfer_ref)
+    if not t["verified"]:
+        raise ValueError("Verify transfer first")
+    return csv_reference(t["path"],["amount","vat"])
+
+def v7_csv_reference(transfer_ref):
+    with LOCK:
+        return _reference(transfer_ref)
+
+def v7_triple_verification(transfer_ref, chatgpt, claude):
+    # Caller supplies model totals; never represent them as authenticated provider results.
+    with LOCK:
+        result=reconcile(chatgpt,claude,_reference(transfer_ref)["totals"])
+        result["model_result_provenance"]="caller_supplied_unverified"
+        return result
+
+def v7_release_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        t["path"].unlink(missing_ok=True)
+        del STATE[transfer_ref]
+        return {"released":True}
+
+CALLS={f.__name__:f for f in (v7_status,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
+    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_release_transfer)}
+S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
+REF={"transfer_ref":S}
+TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","vat"],"additionalProperties":False}
+def schema(name,description,props):
+    return {"name":name,"description":description,"inputSchema":{"type":"object",
+        "properties":props,"required":list(props),"additionalProperties":False},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification"},
+                       "destructiveHint":name=="v7_release_transfer"}}
+TOOLS=[
+    schema("v7_status","Private V7 synthetic staging status.",{}),
+    schema("v7_upload_start","Reserve temporary staging for synthetic data only.",{"size":I,"sha256":S,"synthetic":B}),
+    schema("v7_upload_chunk","Append verified synthetic bytes; no provider transmission.",{**REF,"offset":I,"data_base64":S,"sha256":S}),
+    schema("v7_resume_transfer","Read current offset.",REF),
+    schema("v7_verify_transfer","Verify complete staged file and return exchange metadata only.",REF),
+    schema("v7_csv_reference","Compute local totals for synthetic amount,vat CSV.",REF),
+    schema("v7_triple_verification","Compare caller-supplied model totals with local CSV totals; no model call.",{**REF,"chatgpt":TOTALS,"claude":TOTALS}),
+    schema("v7_release_transfer","Delete temporary staged data.",REF),
+]
