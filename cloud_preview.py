@@ -5,6 +5,7 @@ from urllib.parse import parse_qs
 from cloud_tools import VERSION, MAX_BODY, analyze_csv, extract_upload, rpc
 from shared_v6 import report as shared_report, scope as shared_scope
 import cloud_private
+import cloud_tunnel
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
@@ -101,6 +102,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/csv":
             self.csv_form()
+            return
+        if self.path == "/cloud-tunnel-status":
+            self.send_page(200, json.dumps({"status":cloud_tunnel.status()}), "application/json")
             return
         if self.path == "/healthz":
             self.send_page(200, '{"status":"up"}', "application/json")
@@ -260,5 +264,8 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if os.getenv("CLOUD_PRIVATE_LOOPBACK") == "enabled":
         cloud_private.start()
+        cloud_tunnel.start()
+    import atexit
+    atexit.register(cloud_tunnel.stop)
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
 
