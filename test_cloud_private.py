@@ -46,6 +46,25 @@ class PrivateTests(unittest.TestCase):
      self.assertEqual(t.request("GET","/private-review/test")[0],404)
      self.assertEqual(t.request("POST","/private-review/test","sha=x")[0],404)
     finally:t.doCleanups()
+ def test_stateless_discovery_http(self):
+  from http.client import HTTPConnection
+  s=p.start(0)
+  try:
+   for method,path,headers,body,expected in (
+     ("GET","/.well-known/oauth-protected-resource",{},None,404),
+     ("GET","/mcp",{},None,405),
+     ("POST","/mcp",{},None,415),
+     ("POST","/mcp",{"Content-Type":"application/json","Origin":"https://untrusted.example"},'{}',403),
+     ("POST","/mcp",{"Content-Type":"application/json"},json.dumps({"jsonrpc":"2.0","id":1,"method":"tools/list"}),200)):
+    conn=HTTPConnection("127.0.0.1",s.server_port,timeout=3)
+    try:
+     conn.request(method,path,body,headers)
+     response=conn.getresponse()
+     self.assertEqual(response.status,expected)
+     result=response.read()
+     if expected==200: self.assertEqual(len(json.loads(result)["result"]["tools"]),16)
+    finally:conn.close()
+  finally:s.shutdown();s.server_close()
  def test_loopback(self):
   s=p.start(0)
   try:self.assertEqual(s.server_address[0],"127.0.0.1")
