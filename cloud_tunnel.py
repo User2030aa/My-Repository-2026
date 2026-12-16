@@ -17,6 +17,7 @@ import threading
 import time
 from urllib.parse import urlsplit
 import urllib.request
+import urllib.error
 import zipfile
 
 VERSION = "v0.0.23"
@@ -115,9 +116,21 @@ def worker(cfg):
                 try:
                     with urllib.request.urlopen("http://127.0.0.1:18766/readyz",timeout=2) as response:
                         ready=response.status==200
+                except urllib.error.HTTPError as exc:
+                    ready=False
+                    # Expose only a fixed category, never upstream messages or credentials.
+                    body=exc.read(512).decode("utf-8","replace").lower()
+                    if "oauth discovery pending" in body: category="oauth_discovery_pending"
+                    elif "oauth discovery failed" in body: category="oauth_discovery_failed"
+                    elif "mcp probe failed" in body: category="mcp_probe_failed"
+                    else: category="readiness_pending"
+                    exc.close()
                 except Exception:
                     ready=False
-                set_status("ready" if ready else "starting")
+                    category="health_unreachable"
+                else:
+                    category="readiness_pending"
+                set_status("ready" if ready else category)
             if proc.poll() is None:
                 proc.terminate()
                 try:proc.wait(timeout=5)
