@@ -155,6 +155,23 @@ def review_inputs(transfer_ref):
 TEXT_ALIASES=frozenset(("log","sql","yaml","yml","ini","cfg","toml","html","css",
                         "py","js","ts","java","c","cpp","cs","sh","ps1","r"))
 
+def media_readiness():
+    """Non-secret preflight only; model hashes are checked during actual use."""
+    import cloud_media
+    modules={name:importlib.util.find_spec(name) is not None for name in
+             ("numpy","tesserocr","pypdfium2","pywhispercpp","imageio_ffmpeg")}
+    assets={name:(cloud_media.ASSETS/name).is_file() for name in cloud_media.ASSET_HASHES}
+    try:
+        executable=cloud_media.ffmpeg_executable()
+        decoder=bool(executable)
+    except (ValueError,OSError,RuntimeError):
+        decoder=False
+    return {"media_enabled":cloud_files.media_enabled(),
+            "ffmpeg_available":decoder,"modules_present":modules,"model_files_present":assets,
+            "ocr_prerequisites_present":modules["tesserocr"] and assets["eng.traineddata"] and assets["ara.traineddata"],
+            "speech_prerequisites_present":decoder and modules["numpy"] and modules["pywhispercpp"] and assets["ggml-tiny-q5_1.bin"],
+            "asset_hashes_verified_on_use":True}
+
 def v7_file_capabilities():
     caps=cloud_files.capabilities()
     native=dict(caps["formats"])
@@ -168,7 +185,7 @@ def v7_file_capabilities():
     return {"synthetic_only":True,"worker_platform_supported":sys.platform.startswith("linux"),
             "native_formats":native,"plain_text_formats":sorted(TEXT_ALIASES),
             "missing_python_dependencies":missing,
-            "media_prerequisites_not_probed":caps["media_enabled"],
+            "media_readiness":media_readiness() if caps["media_enabled"] else {"media_enabled":False},
             "max_staged_bytes":QUOTA,"max_analysis_bytes":caps["max_upload_bytes"],
             "analysis_scope":"bounded previews; not full-document semantic analysis",
             "limitations":caps["limitations"],"external_provider_calls":0}
@@ -189,8 +206,16 @@ def v7_analyze_file(transfer_ref,format):
             raise ValueError("Verify file and check parser limit")
         expected=t["sha"]
         raw=t["path"].read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=expected:
-        raise ValueError("Staging integrity failed")
+        if hashlib.sha256(raw).hexdigest()!=expected:
+            raise ValueError("Staging integrity failed")
+        if cloud_files.async_format(parser_format):
+            if not caps["media_readiness"]["speech_prerequisites_present"]:
+                raise ValueError("Speech runtime/model unavailable")
+            if "audio_ref" in t:
+                return {"status":"queued_or_completed","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
+            queued=cloud_files.queue_audio(parser_format,raw)
+            t.update(audio_ref=queued["file_ref"],audio_format=parser_format,expiry=time.monotonic()+TTL)
+            return {"status":"processing","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
     result=cloud_files.bounded_analyze(parser_format,raw)
     if result.get("sha256")!=expected or result.get("external_calls")!=0:
         raise ValueError("Unexpected worker result")
@@ -198,22 +223,43 @@ def v7_analyze_file(transfer_ref,format):
                   data_scope="synthetic",analysis_kind="bounded_preview")
     return result
 
+def v7_audio_result(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        if "audio_ref" not in t:
+            raise ValueError("No staged audio job")
+        response=cloud_files.result(t["audio_ref"])
+        result={"status":response["status"],"transfer_ref":transfer_ref,"external_calls":0}
+        if response["status"]=="completed":
+            data=response["result"]
+            if data.get("sha256")!=t["sha"] or data.get("external_calls")!=0 or data.get("synthetic_only") is not True:
+                raise ValueError("Unexpected speech worker result")
+            result["analysis"]=data["analysis"]
+            result["format"]=t["audio_format"]
+        elif response["status"]=="failed":
+            result["reason"]="resource or format limit; no automatic retry"
+        return result
+
 def v7_release_transfer(transfer_ref):
     with LOCK:
         t=_get(transfer_ref)
         t["path"].unlink(missing_ok=True)
+        # Drop only the job tied to this private transfer.
+        if "audio_ref" in t:
+            with cloud_files.LOCK:
+                cloud_files.STATE.pop(t["audio_ref"],None)
         del STATE[transfer_ref]
         return {"released":True}
 
 CALLS={f.__name__:f for f in (v7_status,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
-    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_release_transfer)}
+    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_audio_result,v7_release_transfer)}
 S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
 REF={"transfer_ref":S}
 TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","vat"],"additionalProperties":False}
 def schema(name,description,props):
     return {"name":name,"description":description,"inputSchema":{"type":"object",
         "properties":props,"required":list(props),"additionalProperties":False},
-        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_analyze_file"},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result"},
                        "destructiveHint":name=="v7_release_transfer"}}
 TOOLS=[
     schema("v7_status","Private V7 synthetic staging status.",{}),
@@ -225,5 +271,6 @@ TOOLS=[
     schema("v7_triple_verification","Compare caller-supplied model totals with local CSV totals; no model call.",{**REF,"chatgpt":TOTALS,"claude":TOTALS}),
     schema("v7_file_capabilities","List configured bounded synthetic file parsers and text aliases.",{}),
     schema("v7_analyze_file","Analyze verified staged synthetic bytes in a bounded worker; no external provider calls.",{**REF,"format":S}),
+    schema("v7_audio_result","Poll staged asynchronous synthetic audio job; no remote provider.",REF),
     schema("v7_release_transfer","Delete temporary staged data.",REF),
 ]
