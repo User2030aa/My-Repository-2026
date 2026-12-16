@@ -19,7 +19,7 @@ MCP connection. Leave the feature off in production pending review.
 5. v7_csv_reference: compute amount and vat totals from a synthetic CSV.
 6. v7_triple_verification: compare caller-supplied model totals against Python.
    This action does not authenticate or obtain either model's response.
-7. v7_release_transfer: delete staging data when done.
+7. v7_prepare_review: provide independent ChatGPT totals before requesting a browser approval. For verified synthetic CSV up to 128 KiB and 4–1000 exact amount,vat numeric rows, prepare two aggregate buckets, with no source rows transmitted.\n8. v7_confirm_review: after the existing one-time browser approval, retrieve the actual provider response and compare its strict decimal totals with Python and the submitted ChatGPT totals. No provider call is performed by this tool. Invalid provider output is unverified.\n9. v7_release_transfer: delete staging data when done.
 
 No original bytes are sent to Claude. Existing provider preview and separate browser
 approval remain unchanged. No patient or confidential content is authorized.
@@ -35,5 +35,5 @@ From the repository root:
 
     python -m unittest -v test_v7_mcp_adapter test_v7_transfer test_v7_verification test_v7_file_engine test_cloud_private test_cloud_preview
 
-The development test run passed 33 tests using Python 3.12 and synthetic fixtures.
+The development test run passed 35 tests using Python 3.12 and synthetic fixtures.
 Existing provider tests mock external responses; no live Claude request was made.
