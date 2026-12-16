@@ -3,6 +3,7 @@ Synthetic numeric data only; private review requires browser approval; provider 
 """
 import csv, io, json, os, re, secrets, hashlib, threading, time, urllib.request
 import cloud_files
+import v7_mcp_adapter as v7
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
@@ -254,7 +255,7 @@ def rpc(message):
     method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
     if method=="tools/list":
         import copy
-        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else []))
+        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS if v7.enabled() else []))
         if parity_enabled():
             for t in available:
                 if t["name"] in ("blind_inputs","preview_files"):
@@ -274,10 +275,15 @@ def rpc(message):
         r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r
     if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
     try:
-        name=p["name"]; f=(FILE_CALLS[name] if file_enabled() and name in FILE_CALLS else CALLS[name]); args=p.get("arguments",{})
+        name=p["name"]
+        if v7.enabled() and name in v7.CALLS:
+            f=v7.CALLS[name]
+        else:
+            f=FILE_CALLS[name] if file_enabled() and name in FILE_CALLS else CALLS[name]
+        args=p.get("arguments",{})
         if not isinstance(args,dict): raise ValueError()
         value=f(**args); bad=False
-    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError):
+    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError,OSError):
         value={"error":"Invalid, expired, or unsupported synthetic request"};bad=True
     return {"jsonrpc":"2.0","id":ident,"result":{"content":[{"type":"text","text":json.dumps(value)}],"isError":bad}}
 class Handler(BaseHTTPRequestHandler):
