@@ -16,12 +16,12 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from v7_transfer import append_chunk, verify_transfer
+from v7_transfer import append_chunk, verify_transfer, verify_replayed_chunk
 from v7_exchange import manifest
 from v7_file_engine import csv_reference, STREAM_FORMATS, STREAM_MAX_BYTES, STREAM_MAX_CELLS, STREAM_MAX_LINE
 from v7_verification import reconcile
 
-VERSION = "7.0.0-preview.3"
+VERSION = "7.0.0-preview.4"
 CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
 QUOTA = 32 * 1024 * 1024
 MAX_TRANSFERS = 8
@@ -76,6 +76,7 @@ def v7_status():
                 "public_nonconfidential_staging_enabled":public_staging_enabled(),
                 "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
                 "ttl_seconds":TTL,"raw_provider_dispatch":False,
+                "idempotent_chunk_replay":True,"resume_survives_process_restart":False,
                 "requires_browser_approval":True,"active_transfers":len(STATE)}
 
 def v7_self_test():
@@ -118,21 +119,36 @@ def v7_upload_chunk(transfer_ref, offset, data_base64, sha256):
         raise ValueError("Invalid base64") from exc
     with LOCK:
         t=_get(transfer_ref)
-        if t["verified"] or type(offset) is not int or offset!=t["offset"] or offset+len(raw)>t["size"]:
+        if type(offset) is not int or offset<0 or offset>t["offset"] or offset+len(raw)>t["size"]:
             raise ValueError("Invalid offset or transfer state")
-        t["offset"]=append_chunk(t["path"],offset,raw,sha256,max_chunk=CHUNK)
+        if t["path"].stat().st_size!=t["offset"]:
+            raise ValueError("Staging offset inconsistent; release and restart transfer")
+        if offset<t["offset"]:
+            verify_replayed_chunk(t["path"],offset,raw,sha256,t["offset"],max_chunk=CHUNK)
+            replayed=True
+        else:
+            if t["verified"]:
+                raise ValueError("Verified transfer cannot be changed")
+            t["offset"]=append_chunk(t["path"],offset,raw,sha256,max_chunk=CHUNK)
+            replayed=False
         t["expiry"]=time.monotonic()+TTL
-        return {"offset":t["offset"]}
+        return {"offset":t["offset"],"replayed":replayed}
 
 def v7_resume_transfer(transfer_ref):
     with LOCK:
         t=_get(transfer_ref)
-        return {"offset":t["offset"],"size":t["size"],"verified":t["verified"]}
+        if t["path"].stat().st_size!=t["offset"]:
+            raise ValueError("Staging offset inconsistent; release and restart transfer")
+        return {"offset":t["offset"],"size":t["size"],"verified":t["verified"],
+                "remaining_bytes":t["size"]-t["offset"],"complete":t["offset"]==t["size"]}
 
 def v7_verify_transfer(transfer_ref):
     with LOCK:
         t=_get(transfer_ref)
-        t["verified"]=verify_transfer(t["path"],t["size"],t["sha"])
+        if t["path"].stat().st_size!=t["offset"]:
+            t["verified"]=False
+            raise ValueError("Staging offset inconsistent; release and restart transfer")
+        t["verified"]=t["offset"]==t["size"] and verify_transfer(t["path"],t["size"],t["sha"])
         result={"verified":t["verified"],"external_sent":False,"data_scope":t["scope"]}
         if t["verified"]:
             m=manifest(t["path"],"chatgpt","claude","synthetic") if t["scope"]=="synthetic" else {"version":1,"size":t["size"],"sha256":t["sha"],"sender":"chatgpt","recipient":"local_analysis","classification":"public_nonconfidential"}
@@ -340,8 +356,8 @@ TOOLS=[
     schema("v7_status","Private V7 staging status and approved data scope.",{}),
     schema("v7_self_test","Run pure synthetic reconciliation smoke test without external calls.",{}),
     schema("v7_upload_start","Reserve staging for synthetic data or separately enabled public non-confidential data; no private or personal data.",{"size":I,"sha256":S,"synthetic":B,"public_data":B}),
-    schema("v7_upload_chunk","Append verified permitted bytes; no provider transmission.",{**REF,"offset":I,"data_base64":S,"sha256":S}),
-    schema("v7_resume_transfer","Read current offset.",REF),
+    schema("v7_upload_chunk","Append verified permitted bytes or acknowledge an identical committed byte range; no provider transmission.",{**REF,"offset":I,"data_base64":S,"sha256":S}),
+    schema("v7_resume_transfer","Read committed offset, remaining bytes, completeness and verification state.",REF),
     schema("v7_verify_transfer","Verify complete staged file and return exchange metadata only.",REF),
     schema("v7_csv_reference","Compute local totals for synthetic amount,vat CSV.",REF),
     schema("v7_triple_verification","Compare caller-supplied model totals with local CSV totals; no model call.",{**REF,"chatgpt":TOTALS,"claude":TOTALS}),
