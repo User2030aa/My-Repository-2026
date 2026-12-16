@@ -53,6 +53,44 @@ class PrivateTests(unittest.TestCase):
      self.assertEqual(t.request("GET","/private-review/test")[0],404)
      self.assertEqual(t.request("POST","/private-review/test","sha=x")[0],404)
     finally:t.doCleanups()
+ def test_parity_batches_and_no_dispatch(self):
+  a="amount,vat\n100,15";b="amount,vat\n110,16.5";c="amount,vat\n90,13.5";d="amount,vat\n120,18"
+  with patch.dict("os.environ",{"CLOUD_PARITY_PREVIEW":"approved"}),patch("urllib.request.urlopen") as send:
+   first=p.blind_inputs([a,b,c,d],True);self.assertEqual(first["batch_count"],3)
+   second=p.next_inputs(first["report_ref"],2);self.assertEqual(second["targets"]["P2_amount"]["down"],"-10.00")
+   self.assertEqual(second,p.next_inputs(first["report_ref"],2))
+   third=p.next_inputs(second["report_ref"],3);self.assertEqual(third["targets"]["P3_amount"]["up"],"20.00")
+   self.assertEqual(p.next_inputs(third["report_ref"],4)["status"],"no_more_batches")
+   self.assertNotEqual(first["report_ref"],second["report_ref"])
+   with self.assertRaises(ValueError):p.next_inputs(first["report_ref"],3)
+   with self.assertRaises(ValueError):p.blind_inputs([a,b,c,d],False)
+   send.assert_not_called()
+ def test_parity_download_auth_expiry_and_formats(self):
+  import cloud_preview as app, cloud_report as cr,zipfile,io
+  from test_cloud_preview import PreviewTests
+  from http.client import HTTPConnection
+  t=PreviewTests("test_health_and_fail_closed");t.setUp()
+  try:
+   with patch.dict("os.environ",{"CLOUD_PARITY_PREVIEW":"approved","CLOUD_PRIVATE_LOOPBACK":"enabled"}),patch.object(app,"READY",True),patch.object(app,"PASSWORD",t.password),patch("urllib.request.urlopen") as send:
+    ref=self.task()["report_ref"]
+    path="/private-report/"+ref
+    self.assertEqual(t.request("GET",path)[0],401)
+    self.assertEqual(t.request("GET",path,auth=t.auth)[0],200)
+    for fmt in cr.FORMATS:
+     conn=HTTPConnection("127.0.0.1",t.server.server_port,timeout=5)
+     try:
+      conn.request("GET",path+"/"+fmt,headers={"Authorization":t.auth})
+      response=conn.getresponse();raw=response.read()
+      self.assertEqual(response.status,200);self.assertIn("attachment",response.getheader("Content-Disposition"))
+      self.assertEqual(response.getheader("Cache-Control"),"no-store")
+      if fmt in ("xlsx","docx"):
+       with zipfile.ZipFile(io.BytesIO(raw)) as z:self.assertIn("[Content_Types].xml",z.namelist())
+      if fmt=="pdf":self.assertTrue(raw.startswith(b"%PDF"))
+     finally:conn.close()
+    p.STATE[ref]["expiry"]=0
+    self.assertEqual(t.request("GET",path,auth=t.auth)[0],400)
+    send.assert_not_called()
+  finally:t.doCleanups()
  def test_stateless_discovery_http(self):
   from http.client import HTTPConnection
   s=p.start(0)
