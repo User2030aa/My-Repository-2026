@@ -50,5 +50,57 @@ class V7MCPTests(unittest.TestCase):
                 rpc("v7_release_transfer",transfer_ref=ref)
             self.assertTrue(rpc("v7_resume_transfer",transfer_ref=ref)[0])
 
+    def test_approved_review(self):
+        raw=b"amount,vat\n100,15\n200,30\n300,45\n400,60\n"
+        with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved"}), \
+             patch.multiple(app,LIVE=True,KEY="test-only",MODEL="mock"), \
+             patch("urllib.request.urlopen") as send:
+            ref=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)[1]["transfer_ref"]
+            try:
+                rpc("v7_upload_chunk",transfer_ref=ref,offset=0,data_base64=base64.b64encode(raw).decode(),sha256=sha(raw))
+                rpc("v7_verify_transfer",transfer_ref=ref)
+                bad,preview=rpc("v7_prepare_review",transfer_ref=ref,chatgpt={"amount":"1000","vat":"150"})
+                self.assertFalse(bad)
+                report=preview["report_ref"]
+                phash=preview["preview_sha256"]
+                self.assertFalse(preview["external_sent"])
+                self.assertNotIn("100,15",preview["claude_preview"])
+                self.assertTrue(rpc("v7_confirm_review",report_ref=report,preview_sha256="wrong")[0])
+                self.assertEqual(rpc("v7_confirm_review",report_ref=report,preview_sha256=phash)[1]["status"],"pending")
+                send.assert_not_called()
+                task=app.approval_page(report)
+                answer=json.dumps({"amount":"1000","vat":"150"})
+                send.return_value.__enter__.return_value.read.return_value=json.dumps({"content":[{"type":"text","text":answer}]}).encode()
+                self.assertEqual(app.approve(report,task["csrf"],phash)["status"],"completed")
+                bad,out=rpc("v7_confirm_review",report_ref=report,preview_sha256=phash)
+                self.assertFalse(bad)
+                self.assertTrue(out["verification"]["passed"])
+                self.assertEqual(out["model_result_provenance"]["claude"],"approved_provider_response")
+                self.assertEqual(out["file_sha256"],sha(raw))
+                with self.assertRaises(ValueError):
+                    app.approve(report,task["csrf"],phash)
+                send.assert_called_once()
+                # An invalid provider result must not become a successful match.
+                with app.LOCK:
+                    app.STATE[report]["answer"]='{"amount":"bad","vat":"150"}'
+                bad,out=rpc("v7_confirm_review",report_ref=report,preview_sha256=phash)
+                self.assertFalse(bad)
+                self.assertEqual(out["verification_status"],"unverified")
+                self.assertNotIn("verification",out)
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
+    def test_review_rejects_extra_columns(self):
+        raw=b"amount,vat,name\n1,1,A\n2,2,B\n3,3,C\n4,4,D\n"
+        with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved"}),patch("urllib.request.urlopen") as send:
+            ref=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)[1]["transfer_ref"]
+            try:
+                rpc("v7_upload_chunk",transfer_ref=ref,offset=0,data_base64=base64.b64encode(raw).decode(),sha256=sha(raw))
+                rpc("v7_verify_transfer",transfer_ref=ref)
+                self.assertTrue(rpc("v7_prepare_review",transfer_ref=ref,chatgpt={"amount":"10","vat":"10"})[0])
+                send.assert_not_called()
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
 if __name__=="__main__":
     unittest.main()
