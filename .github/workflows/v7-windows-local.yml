@@ -5,6 +5,12 @@ on:
       - 'v7_*.py'
       - 'test_v7_*.py'
       - '.github/workflows/v7-windows-local.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'v7_*.py'
+      - 'test_v7_*.py'
+      - '.github/workflows/v7-windows-local.yml'
   workflow_dispatch:
 permissions:
   contents: read
