@@ -4,12 +4,18 @@ on:
     paths:
       - 'v7_*.py'
       - 'test_v7_*.py'
+      - 'install_v7_local.py'
+      - '*AskClaude7.cmd'
+      - 'V7_LOCAL_SETUP.md'
       - '.github/workflows/v7-windows-local.yml'
   push:
     branches: [main]
     paths:
       - 'v7_*.py'
       - 'test_v7_*.py'
+      - 'install_v7_local.py'
+      - '*AskClaude7.cmd'
+      - 'V7_LOCAL_SETUP.md'
       - '.github/workflows/v7-windows-local.yml'
   workflow_dispatch:
 permissions:
@@ -26,6 +32,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Synthetic local MCP and file worker tests
-        run: python -m unittest -v test_v7_local test_v7_file_engine test_v7_transfer
+        run: python -m unittest -v test_v7_local test_v7_file_engine test_v7_transfer test_v7_installer
       - name: Local runtime self-test
         run: python v7_local.py --self-test
