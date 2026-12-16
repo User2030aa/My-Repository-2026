@@ -27,10 +27,20 @@ class MediaTests(unittest.TestCase):
         a=f.bounded_analyze("pdf",b.getvalue())["analysis"]
         self.assertTrue(a["ocr_performed"]);self.assertIn("SYNTHETIC TEST 123",a["ocr_pages"][0]["ocr_text"])
     def test_actual_speech(self):
-        r=f.bounded_analyze("mp3",SPEECH_MP3)
+        with patch.dict(os.environ,{"CLOUD_SPEECH_PREVIEW":"approved"}):
+            r=f.bounded_analyze("mp3",SPEECH_MP3)
         self.assertTrue(r["analysis"]["transcription"])
         self.assertTrue(r["analysis"]["transcript"].strip())
         self.assertEqual(r["external_calls"],0)
+    def test_speech_gate(self):
+        with patch.dict(os.environ,{"CLOUD_SPEECH_PREVIEW":"disabled"}):
+            r=f.bounded_analyze("mp3",SPEECH_MP3)
+            self.assertFalse(r["analysis"]["transcription"])
+            self.assertIn("disabled",r["analysis"]["transcript_reason"])
+            self.assertGreater(r["analysis"]["audio_peak"],0)
+            self.assertFalse(f.capabilities()["speech_enabled"])
+            self.assertEqual(len(f.formats()),31)
+            self.assertEqual(r["external_calls"],0)
     def test_silent_audio_and_video_formats(self):
         import tempfile
         import imageio_ffmpeg
