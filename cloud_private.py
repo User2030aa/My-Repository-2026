@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
 from cloud_tools import rpc as demo_rpc, NUMBER
 
-VERSION = "6.0.0-cloud-preview.6"
+VERSION = "6.0.0-cloud-preview.6.2"
 BASE = "https://ask-claude-cloud-preview-2026.onrender.com"
 LIVE = os.getenv("CLOUD_CLAUDE_LIVE", "") == "approved"
 MODEL = os.getenv("CLAUDE_MODEL", "").strip()
@@ -48,7 +48,8 @@ def read_csv(s):
         if len(result)>1000: raise ValueError("Row limit")
     if not result: raise ValueError("Empty dataset")
     return result
-def blind_inputs(files, synthetic):
+def parity_enabled(): return os.getenv("CLOUD_PARITY_PREVIEW")=="approved"
+def _legacy_blind_inputs(files, synthetic):
     if synthetic is not True or not isinstance(files,list) or len(files)!=2: raise ValueError("Two synthetic CSV text strings required")
     a,b=map(read_csv,files)
     if len(a)!=len(b): raise ValueError("Rows must be aligned and equal in count")
@@ -62,6 +63,30 @@ def blind_inputs(files, synthetic):
         reference[name]={"net":money(up+down),"absolute":money(up-down),"unequal":len(d)-equal}
     ref=create({"blind":blind,"reference":reference,"status":"blind"})
     return {"report_ref":ref,"batch":1,"batch_count":1,"synthetic":True,"targets":blind}
+def blind_inputs(files, synthetic):
+    if not parity_enabled() or (isinstance(files,list) and len(files)==2):
+        return _legacy_blind_inputs(files,synthetic)
+    if synthetic is not True or not isinstance(files,list) or not 3<=len(files)<=4:
+        raise ValueError("2 to 4 synthetic CSV tables required")
+    if any(not isinstance(x,str) for x in files) or sum(len(x.encode()) for x in files)>120000:raise ValueError("Total size")
+    tables=list(map(read_csv,files)); a=tables[0]
+    if any(len(t)!=len(a) for t in tables):raise ValueError("Rows must align")
+    batches=[]
+    for j,b in enumerate(tables[1:],1):
+        blind={};reference={}
+        for i,name in enumerate(("amount","vat")):
+            k=f"P{j}_{name}"
+            d=[y[i]-x[i] for x,y in zip(a,b)]
+            up=sum(max(x,Decimal(0)) for x in d);down=sum(min(x,Decimal(0)) for x in d)
+            equal=sum(x==0 for x in d)
+            blind[k]={"up":money(up),"down":money(down),"pairs":len(d),"equal":equal}
+            reference[k]={"net":money(up+down),"absolute":money(up-down),"unequal":len(d)-equal}
+        batches.append({"blind":blind,"reference":reference})
+    return _new_batch(batches,0)
+def _new_batch(batches,index):
+    # Only aggregate numeric values are retained; no source rows.
+    r=create({**batches[index],"status":"blind","series":batches,"batch_index":index})
+    return {"report_ref":r,"batch":index+1,"batch_count":len(batches),"synthetic":True,"targets":batches[index]["blind"]}
 def preview(ref,predictions_json):
     with LOCK:
         task=get(ref)
@@ -75,7 +100,9 @@ def preview(ref,predictions_json):
             if not 0<=v["unequal"]<=task["blind"][k]["pairs"]: raise ValueError("Invalid count")
         prompt="Synthetic numeric comparison only. Independently calculate net=up+down, absolute=up-down, unequal=pairs-equal for each target. Return ONLY a JSON object keyed by targets with net and absolute decimal strings and unequal integer. Input: "+json.dumps(task["blind"],sort_keys=True)
         task.update(status="pending",predictions=clean,prompt=prompt,sha=digest(prompt),csrf=secrets.token_urlsafe(32))
-        return {"report_ref":ref,"preview_sha256":task["sha"],"claude_preview":prompt,"approval_url":BASE+"/private-review/"+ref,"external_sent":False,"live_enabled":bool(LIVE and MODEL and KEY)}
+        result={"report_ref":ref,"preview_sha256":task["sha"],"claude_preview":prompt,"approval_url":BASE+"/private-review/"+ref,"external_sent":False,"live_enabled":bool(LIVE and MODEL and KEY)}
+        if "series" in task:result.update(batch=task["batch_index"]+1,batch_count=len(task["series"]))
+        return result
 def ask_claude(prompt, synthetic):
     if synthetic is not True or not isinstance(prompt,str) or not 1<=len(prompt)<=1000: raise ValueError("Standalone non-private question only")
     ref=create({"status":"pending","prompt":prompt,"sha":digest(prompt),"csrf":secrets.token_urlsafe(32)})
@@ -159,13 +186,26 @@ def export_report(ref):
         if task["status"]=="completed": report["review"]=confirm(ref,task["sha"])
         out=io.StringIO(); writer=csv.writer(out);writer.writerow(["target","net","absolute","unequal"])
         for k,v in task["reference"].items():writer.writerow([k,v["net"],v["absolute"],v["unequal"]])
-        return {"report":report,"csv":out.getvalue(),"formats":["JSON","CSV"],"stored":False}
+        result={"report":report,"csv":out.getvalue(),"formats":["JSON","CSV"],"stored":False}
+        if parity_enabled():
+            if "series" in task:report.update(batch=task["batch_index"]+1,batch_count=len(task["series"]))
+            result.update(formats=["JSON","CSV","HTML","XLSX","DOCX","PDF"],download_page=BASE+"/private-report/"+ref,download_expires_in=max(0,int(task["expiry"]-time.monotonic())))
+        return result
 def bridge_status():
-    return {"version":VERSION,"transport":"secure tunnel required","data":"synthetic only","live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False}
+    return {"version":VERSION,"transport":"secure tunnel required","data":"synthetic only","live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
 def next_inputs(report_ref,batch):
     with LOCK:
-        get(report_ref)
-        return {"status":"no_more_batches","batch":batch}
+        task=get(report_ref)
+        if not parity_enabled() or "series" not in task:return {"status":"no_more_batches","batch":batch}
+        expected=task["batch_index"]+2
+        if type(batch) is not int or batch!=expected:raise ValueError("Request next sequential batch")
+        if batch>len(task["series"]):return {"status":"no_more_batches","batch":batch}
+        # Each new batch has distinct preview hash and browser consent; no auto dispatch.
+        if "next_result" in task:
+            get(task["next_result"]["report_ref"]);return task["next_result"]
+        result=_new_batch(task["series"],batch-1)
+        task["next_result"]=result
+        return result
 def prepare_round(report_ref,predictions_json): return preview(report_ref,predictions_json)
 def preview_files(files,synthetic,predictions_json):
     r=blind_inputs(files,synthetic)
@@ -212,7 +252,19 @@ for tool in FILE_TOOLS:
 def rpc(message):
     if not isinstance(message,dict): return demo_rpc(message)
     method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
-    if method=="tools/list": return {"jsonrpc":"2.0","id":ident,"result":{"tools":TOOLS+(FILE_TOOLS if file_enabled() else [])}}
+    if method=="tools/list":
+        import copy
+        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else []))
+        if parity_enabled():
+            for t in available:
+                if t["name"] in ("blind_inputs","preview_files"):
+                    t["inputSchema"]["properties"]["files"]["maxItems"]=4
+                    t["description"]="Compare 2–4 aligned numeric synthetic CSV tables, first as baseline; each batch separately approved."
+                if t["name"]=="next_inputs":
+                    t["description"]="Get next sequential synthetic aggregate batch; no external call."
+                    t["annotations"]["readOnlyHint"]=False
+                if t["name"]=="export_report":t["description"]="Return JSON/CSV and authenticated expiring download page for HTML, XLSX, DOCX, PDF."
+        return {"jsonrpc":"2.0","id":ident,"result":{"tools":available}}
     if method=="initialize":
         r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r
     if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
