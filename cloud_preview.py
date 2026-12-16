@@ -4,6 +4,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs
 from cloud_tools import VERSION, MAX_BODY, analyze_csv, extract_upload, rpc
 from shared_v6 import report as shared_report, scope as shared_scope
+import cloud_private
+import cloud_tunnel
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
@@ -62,7 +64,34 @@ class Handler(BaseHTTPRequestHandler):
     def page(self, body):
         return '<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Ask Claude Cloud Preview 6</title><style>body{font-family:system-ui;max-width:640px;margin:40px auto;padding:16px;line-height:1.8}button{padding:12px}pre{white-space:pre-wrap}</style><h1>اختبار الاتصال السحابي</h1>' + body + '</html>'
 
+    def private_review(self, submit=False):
+        if os.getenv("CLOUD_PRIVATE_LOOPBACK") != "enabled":
+            self.send_page(404, "Not found", "text/plain"); return
+        if not self.authorized(): return
+        ref = self.path.removeprefix("/private-review/")
+        if not ref or "/" in ref or "?" in ref:
+            self.send_page(404, "Not found", "text/plain"); return
+        try:
+            if submit:
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 1024 or self.headers.get_content_type() != "application/x-www-form-urlencoded": raise ValueError()
+                fields = parse_qs(self.rfile.read(length).decode(), strict_parsing=True, max_num_fields=4)
+                if set(fields) != {"sha", "csrf", "consent"} or any(len(v)!=1 for v in fields.values()) or fields["consent"] != ["yes"]: raise ValueError()
+                result = cloud_private.approve(ref,fields["csrf"][0],fields["sha"][0])
+                self.send_page(200,self.page("<h2>حالة الموافقة</h2><pre>"+html.escape(json.dumps(result,ensure_ascii=False))+"</pre>"));return
+            task = cloud_private.approval_page(ref)
+            body = "<h2>معاينة المراجعة الخاصة</h2><p>لا ترسل ملفات العمل أو بيانات المرضى. راجع النص بالكامل. الاستدعاء الخارجي قد يستهلك الرصيد.</p><pre dir='ltr'>"+html.escape(task["prompt"])+"</pre><p>الحالة: "+html.escape(task["status"])+"</p>"
+            if task["status"] == "pending":
+                if cloud_private.LIVE and cloud_private.MODEL and cloud_private.KEY:
+                    body += '<form method="post"><input type="hidden" name="csrf" value="'+task["csrf"]+'"><input type="hidden" name="sha" value="'+task["sha"]+'"><label><input type="checkbox" name="consent" value="yes" required> أؤكد عدم وجود بيانات خاصة وأوافق على إرسال النص الظاهر فقط باستخدام رصيد API الحالي.</label><p><button>إرسال إلى Claude مرة واحدة</button></p></form>'
+                else:
+                    body += "<p>الاتصال الخارجي معطل حتى يتم التحقق من الرصيد الحالي وعدم الشحن التلقائي.</p>"
+            self.send_page(200,self.page(body))
+        except (UnicodeError,ValueError,KeyError):
+            self.send_page(400,"Invalid or expired approval","text/plain")
     def do_GET(self):
+        if self.path.startswith("/private-review/"):
+            self.private_review();return
         if self.path == "/v6-demo":
             if not self.authorized():
                 return
@@ -74,6 +103,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/csv":
             self.csv_form()
             return
+        if self.path == "/cloud-tunnel-status":
+            self.send_page(200, json.dumps({"status":cloud_tunnel.status()}), "application/json")
+            return
         if self.path == "/healthz":
             self.send_page(200, '{"status":"up"}', "application/json")
             return
@@ -81,6 +113,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404, "Not found", "text/plain")
             return
         if not self.authorized():
+            return
+        if not cloud_private.LIVE:
+            self.send_page(200, self.page('<p>استدعاء Claude معطل حتى التحقق من الرصيد وإعادة الشحن.</p><p><a href="/csv">تحليل CSV اصطناعي</a> | <a href="/v6-demo">لوحة الإصدار السادس</a></p>'))
             return
         now = time.monotonic()
         token = secrets.token_urlsafe(32)
@@ -147,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global LAST_CALL
+        if self.path.startswith("/private-review/"):
+            self.private_review(submit=True);return
         if self.path == "/mcp":
             self.mcp_post()
             return
@@ -157,6 +194,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404, "Not found", "text/plain")
             return
         if not self.authorized():
+            return
+        if not cloud_private.LIVE:
+            self.send_page(403, "Live provider disabled", "text/plain")
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
@@ -228,5 +268,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_page(200, self.page("<pre>" + html.escape(result) + "</pre><a href='/'>اختبار جديد</a>"))
 
 if __name__ == "__main__":
+    if os.getenv("CLOUD_PRIVATE_LOOPBACK") == "enabled":
+        cloud_private.start()
+        cloud_tunnel.start()
+    import atexit
+    atexit.register(cloud_tunnel.stop)
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
 

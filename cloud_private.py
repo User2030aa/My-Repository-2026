@@ -1,0 +1,202 @@
+"""Private loopback MCP service. Only a separately approved secure tunnel may expose it.
+Synthetic numeric data only; private review requires browser approval; provider disabled by default.
+"""
+import csv, io, json, os, re, secrets, hashlib, threading, time, urllib.request
+from decimal import Decimal
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from shared_v6 import TOOLS as DEMOS, HANDLERS
+from cloud_tools import rpc as demo_rpc, NUMBER
+
+VERSION = "6.0.0-cloud-preview.4"
+BASE = "https://ask-claude-cloud-preview-2026.onrender.com"
+LIVE = os.getenv("CLOUD_CLAUDE_LIVE", "") == "approved"
+MODEL = os.getenv("CLAUDE_MODEL", "").strip()
+KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
+LOCK = threading.RLock()
+STATE = {}
+TTL = 600
+MAX_TASKS = 32
+NUM = re.compile(r"-?[0-9]{1,12}(?:\.[0-9]{1,2})?\Z")
+def amount(x):
+    if not isinstance(x, str) or not NUM.fullmatch(x): raise ValueError("Use decimal strings")
+    return Decimal(x)
+def money(x): return f"{x:.2f}"
+def digest(s): return hashlib.sha256(s.encode()).hexdigest()
+def prune():
+    for key in list(STATE):
+        if STATE[key]["expiry"] <= time.monotonic(): STATE.pop(key)
+def create(data):
+    with LOCK:
+        prune()
+        if len(STATE) >= MAX_TASKS: raise ValueError("Too many pending tasks")
+        ref = secrets.token_urlsafe(24)
+        STATE[ref] = dict(data, expiry=time.monotonic()+TTL)
+        return ref
+def get(ref):
+    prune()
+    if not isinstance(ref,str) or ref not in STATE: raise ValueError("Unknown or expired reference")
+    return STATE[ref]
+def read_csv(s):
+    if not isinstance(s,str) or len(s.encode()) > 65536: raise ValueError("CSV size")
+    reader=csv.reader(io.StringIO(s),strict=True)
+    if next(reader,None)!=["amount","vat"]: raise ValueError("Use amount,vat header; no identifiers")
+    result=[]
+    for row in reader:
+        if len(row)!=2 or not all(NUMBER.fullmatch(x) for x in row): raise ValueError("Numeric data only")
+        result.append(tuple(map(Decimal,row)))
+        if len(result)>1000: raise ValueError("Row limit")
+    if not result: raise ValueError("Empty dataset")
+    return result
+def blind_inputs(files, synthetic):
+    if synthetic is not True or not isinstance(files,list) or len(files)!=2: raise ValueError("Two synthetic CSV text strings required")
+    a,b=map(read_csv,files)
+    if len(a)!=len(b): raise ValueError("Rows must be aligned and equal in count")
+    blind={}; reference={}
+    for i,name in enumerate(("P1_amount","P1_vat")):
+        d=[y[i]-x[i] for x,y in zip(a,b)]
+        up=sum(max(x,Decimal(0)) for x in d)
+        down=sum(min(x,Decimal(0)) for x in d)
+        equal=sum(x==0 for x in d)
+        blind[name]={"up":money(up),"down":money(down),"pairs":len(d),"equal":equal}
+        reference[name]={"net":money(up+down),"absolute":money(up-down),"unequal":len(d)-equal}
+    ref=create({"blind":blind,"reference":reference,"status":"blind"})
+    return {"report_ref":ref,"batch":1,"batch_count":1,"synthetic":True,"targets":blind}
+def preview(ref,predictions_json):
+    with LOCK:
+        task=get(ref)
+        if task["status"]!="blind": raise ValueError("Already prepared")
+        preds=json.loads(predictions_json)
+        if not isinstance(preds,dict) or set(preds)!=set(task["blind"]): raise ValueError("Predictions for all targets required")
+        clean={}
+        for k,v in preds.items():
+            if not isinstance(v,dict) or set(v)!={"net","absolute","unequal"} or type(v["unequal"]) is not int: raise ValueError("Invalid predictions")
+            clean[k]={"net":money(amount(str(v["net"]))),"absolute":money(amount(str(v["absolute"]))),"unequal":v["unequal"]}
+            if not 0<=v["unequal"]<=task["blind"][k]["pairs"]: raise ValueError("Invalid count")
+        prompt="Synthetic numeric comparison only. Independently calculate net=up+down, absolute=up-down, unequal=pairs-equal for each target. Return ONLY a JSON object keyed by targets with net and absolute decimal strings and unequal integer. Input: "+json.dumps(task["blind"],sort_keys=True)
+        task.update(status="pending",predictions=clean,prompt=prompt,sha=digest(prompt),csrf=secrets.token_urlsafe(32))
+        return {"report_ref":ref,"preview_sha256":task["sha"],"claude_preview":prompt,"approval_url":BASE+"/private-review/"+ref,"external_sent":False,"live_enabled":bool(LIVE and MODEL and KEY)}
+def ask_claude(prompt, synthetic):
+    if synthetic is not True or not isinstance(prompt,str) or not 1<=len(prompt)<=1000: raise ValueError("Standalone non-private question only")
+    ref=create({"status":"pending","prompt":prompt,"sha":digest(prompt),"csrf":secrets.token_urlsafe(32)})
+    return {"report_ref":ref,"preview_sha256":digest(prompt),"claude_preview":prompt,"approval_url":BASE+"/private-review/"+ref,"external_sent":False,"live_enabled":bool(LIVE and MODEL and KEY)}
+def approval_page(ref):
+    with LOCK:
+        task=get(ref)
+        return {k:task[k] for k in ("status","prompt","sha","csrf")}
+def approve(ref,csrf,sha):
+    with LOCK:
+        task=get(ref)
+        if task["status"]!="pending" or not secrets.compare_digest(task["csrf"],csrf) or not secrets.compare_digest(task["sha"],sha): raise ValueError("Invalid or used approval")
+        if not (LIVE and MODEL and KEY): return {"status":"blocked","reason":"Existing credit and no-auto-reload must be verified; live provider not enabled."}
+        task["status"]="sending"; prompt=task["prompt"]
+    # No retries. Never send raw files. Browser action is the only dispatch path.
+    try:
+        req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps({"model":MODEL,"max_tokens":512,"messages":[{"role":"user","content":prompt}]}).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
+        with urllib.request.urlopen(req,timeout=25) as response:
+            data=json.loads(response.read(65536))
+        result="\n".join(x["text"] for x in data["content"] if x.get("type")=="text")
+        with LOCK:
+            task=get(ref); task.update(status="completed",answer=result)
+    except Exception:
+        with LOCK:
+            if ref in STATE: STATE[ref]["status"]="failed"
+        return {"status":"failed","retry":False}
+    return {"status":"completed"}
+def confirm(ref,sha):
+    with LOCK:
+        task=get(ref)
+        if not secrets.compare_digest(task.get("sha",""),sha): raise ValueError("Preview mismatch")
+        status=task["status"]
+        result={"report_ref":ref,"status":status,"external_sent":status in ("completed","failed","sending")}
+        if status!="completed": return result
+        if "reference" not in task:
+            result["claude_response"]=task["answer"]; return result
+        result["metrics"]={}
+        try:
+            model=json.loads(task["answer"])
+        except (ValueError,TypeError): model={}
+        for k,r in task["reference"].items():
+            p=task["predictions"][k]
+            raw=model.get(k,{}) if isinstance(model,dict) else {}
+            normalized={}
+            for field in r:
+                try:
+                    v=raw[field]
+                    if field=="unequal":
+                        if type(v) is not int: raise ValueError()
+                        normalized[field]=v
+                    else: normalized[field]=money(amount(str(v)))
+                except (KeyError,TypeError,ValueError): normalized[field]=None
+            result["metrics"][k]={f:{"python":r[f],"chatgpt":p[f],"claude":normalized[f],"state":"triple_match" if r[f]==p[f]==normalized[f] else "unverified" if normalized[f] is None else "disagreement"} for f in r}
+        return result
+def export_report(ref):
+    with LOCK:
+        task=get(ref)
+        if "reference" not in task: raise ValueError("Not a comparison")
+        report={"report_ref":ref,"synthetic":True,"python_reference":task["reference"],"status":task["status"]}
+        if "predictions" in task: report["chatgpt_predictions"]=task["predictions"]
+        if task["status"]=="completed": report["review"]=confirm(ref,task["sha"])
+        out=io.StringIO(); writer=csv.writer(out);writer.writerow(["target","net","absolute","unequal"])
+        for k,v in task["reference"].items():writer.writerow([k,v["net"],v["absolute"],v["unequal"]])
+        return {"report":report,"csv":out.getvalue(),"formats":["JSON","CSV"],"stored":False}
+def bridge_status():
+    return {"version":VERSION,"transport":"secure tunnel required","data":"synthetic only","live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False}
+def next_inputs(report_ref,batch):
+    with LOCK:
+        get(report_ref)
+        return {"status":"no_more_batches","batch":batch}
+def prepare_round(report_ref,predictions_json): return preview(report_ref,predictions_json)
+def preview_files(files,synthetic,predictions_json):
+    r=blind_inputs(files,synthetic)
+    return preview(r["report_ref"],predictions_json)
+def confirm_round(report_ref,preview_sha256): return confirm(report_ref,preview_sha256)
+def review_files(report_ref,preview_sha256): return confirm(report_ref,preview_sha256)
+def export_report_tool(report_ref): return export_report(report_ref)
+def schema(name,description,props,required):
+    return {"name":name,"description":description,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":False},"annotations":{"readOnlyHint":name in ("bridge_status","next_inputs","confirm_round","review_files","export_report"),"destructiveHint":False}}
+S={"type":"string"}; B={"type":"boolean"}; I={"type":"integer"}; F={"type":"array","items":S,"minItems":2,"maxItems":2}
+REF={"report_ref":S}; CHECK={"report_ref":S,"preview_sha256":S}
+TOOLS=DEMOS+[
+    schema("bridge_status","Private cloud readiness; no external call.",{},[]),
+    schema("blind_inputs","Two aligned synthetic CSV text strings, amount,vat; no patient data or file URLs.",{"files":F,"synthetic":B},["files","synthetic"]),
+    schema("prepare_round","Create exact independent review preview; browser approval required.",{"report_ref":S,"predictions_json":S},["report_ref","predictions_json"]),
+    schema("preview_files","Synthetic CSV text and independent predictions; no sending.",{"files":F,"synthetic":B,"predictions_json":S},["files","synthetic","predictions_json"]),
+    schema("confirm_round","Retrieve status/results after browser approval; cannot send.",CHECK,list(CHECK)),
+    schema("review_files","Retrieve review after browser approval; cannot send.",CHECK,list(CHECK)),
+    schema("next_inputs","Check additional batch; preview currently supports one batch.",{"report_ref":S,"batch":I},["report_ref","batch"]),
+    schema("export_report","Return JSON and CSV in response, no stored files.",REF,list(REF)),
+    schema("ask_claude","Prepare a standalone non-private question for exact browser approval; no direct send.",{"prompt":S,"synthetic":B},["prompt","synthetic"])
+]
+CALLS={f.__name__:f for f in (bridge_status,blind_inputs,prepare_round,preview_files,confirm_round,review_files,next_inputs,ask_claude)}
+CALLS["export_report"]=export_report_tool
+def rpc(message):
+    if not isinstance(message,dict): return demo_rpc(message)
+    method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
+    if method=="tools/list": return {"jsonrpc":"2.0","id":ident,"result":{"tools":TOOLS}}
+    if method=="initialize":
+        r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r
+    if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
+    try:
+        f=CALLS[p["name"]]; args=p.get("arguments",{})
+        if not isinstance(args,dict): raise ValueError()
+        value=f(**args); bad=False
+    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError):
+        value={"error":"Invalid, expired, or unsupported synthetic request"};bad=True
+    return {"jsonrpc":"2.0","id":ident,"result":{"content":[{"type":"text","text":json.dumps(value)}],"isError":bad}}
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def setup(self):
+        super().setup(); self.connection.settimeout(15)
+    def do_POST(self):
+        if self.path!="/mcp" or self.headers.get("Origin"): self.send_error(403);return
+        try:
+            size=int(self.headers.get("Content-Length","0"))
+            if not 0<size<=150000 or self.headers.get_content_type()!="application/json": raise ValueError()
+            result=rpc(json.loads(self.rfile.read(size)))
+            body=json.dumps(result).encode() if result is not None else b""
+            self.send_response(200 if result is not None else 202);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+        except (ValueError,RecursionError):self.send_error(400)
+def start(port=18765):
+    server=ThreadingHTTPServer(("127.0.0.1",port),Handler)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    return server

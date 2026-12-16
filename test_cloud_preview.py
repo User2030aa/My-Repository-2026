@@ -40,7 +40,7 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/")[0], 503)
 
     def test_explicit_single_use_consent(self):
-        with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password), patch.object(app, "LAST_CALL", -1000), patch.object(app, "answer", return_value="mocked") as mock:
+        with patch.object(app.cloud_private, "LIVE", True), patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password), patch.object(app, "LAST_CALL", -1000), patch.object(app, "answer", return_value="mocked") as mock:
             self.assertEqual(self.request("GET", "/")[0], 401)
             status, page = self.request("GET", "/", auth=self.auth)
             self.assertEqual(status, 200)
@@ -51,6 +51,14 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(self.request("POST", "/confirm", payload, self.auth)[0], 403)
             mock.assert_called_once_with()
 
+
+    def test_legacy_provider_also_disabled(self):
+        with patch.object(app.cloud_private, "LIVE", False), patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password), patch.object(app, "answer") as mock:
+            status, body = self.request("GET", "/", auth=self.auth)
+            self.assertEqual(status, 200)
+            self.assertNotIn('action="/confirm"', body)
+            self.assertEqual(self.request("POST", "/confirm", "token=x&approve=yes", self.auth)[0], 403)
+            mock.assert_not_called()
 
     def test_numeric_csv(self):
         from cloud_tools import analyze_csv, SAMPLE
