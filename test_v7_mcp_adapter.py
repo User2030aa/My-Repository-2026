@@ -150,8 +150,60 @@ class V7MCPTests(unittest.TestCase):
                     self.assertFalse(bad,out)
                     self.assertEqual(rpc("v7_resume_transfer",transfer_ref=ref)[1]["offset"],offset+len(chunk))
                 self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
-                self.assertTrue(rpc("v7_analyze_file",transfer_ref=ref,format="txt")[0])
-                self.assertEqual(rpc("v7_file_capabilities")[1]["max_analysis_bytes"],1024*1024)
+                bad,result=rpc("v7_analyze_file",transfer_ref=ref,format="txt")
+                self.assertFalse(bad,result)
+                self.assertEqual(result["analysis_kind"],"streaming_summary")
+                self.assertEqual(result["analysis"]["lines"],160000)
+                self.assertEqual(result["sha256"],sha(raw))
+                caps=rpc("v7_file_capabilities")[1]
+                self.assertEqual(caps["max_analysis_bytes"],1024*1024)
+                self.assertEqual(caps["max_streaming_analysis_bytes"],32*1024*1024)
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
+    def test_stream_above_ten_mib(self):
+        raw=b"amount,vat\n"+b"100000000000.00,15000000000.00\n"*360000
+        self.assertGreater(len(raw),10*1024*1024)
+        flags={"CLOUD_V7_EXCHANGE":"approved","CLOUD_MEDIA_PREVIEW":"approved",
+               "CLOUD_LARGE_UPLOAD_PREVIEW":"approved"}
+        with patch.dict(os.environ,flags),patch("urllib.request.urlopen") as send:
+            ref=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)[1]["transfer_ref"]
+            try:
+                for offset in range(0,len(raw),65536):
+                    chunk=raw[offset:offset+65536]
+                    self.assertFalse(rpc("v7_upload_chunk",transfer_ref=ref,offset=offset,
+                                         data_base64=base64.b64encode(chunk).decode(),sha256=sha(chunk))[0])
+                self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
+                bad,result=rpc("v7_analyze_file",transfer_ref=ref,format="csv")
+                self.assertFalse(bad,result)
+                self.assertEqual(result["analysis_kind"],"streaming_summary")
+                self.assertEqual(result["analysis"]["rows"],360001)
+                self.assertEqual(result["analysis"]["numeric_columns"][0]["sum"],"36000000000000000.00")
+                self.assertEqual(result["sha256"],sha(raw))
+                self.assertTrue(rpc("v7_analyze_file",transfer_ref=ref,format="xlsx")[0])
+                send.assert_not_called()
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
+    def test_stream_at_staging_quota(self):
+        raw=b"a\n"*(16*1024*1024)
+        with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved","CLOUD_MEDIA_PREVIEW":"disabled"}):
+            digest=sha(raw)
+            bad,start=rpc("v7_upload_start",size=len(raw),sha256=digest,synthetic=True)
+            self.assertFalse(bad,start)
+            ref=start["transfer_ref"]
+            try:
+                self.assertTrue(rpc("v7_upload_start",size=1,sha256=sha(b"x"),synthetic=True)[0])
+                for offset in range(0,len(raw),65536):
+                    chunk=raw[offset:offset+65536]
+                    self.assertFalse(rpc("v7_upload_chunk",transfer_ref=ref,offset=offset,
+                                         data_base64=base64.b64encode(chunk).decode(),sha256=sha(chunk))[0])
+                self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
+                bad,result=rpc("v7_analyze_file",transfer_ref=ref,format="txt")
+                self.assertFalse(bad,result)
+                self.assertEqual(result["bytes"],32*1024*1024)
+                self.assertEqual(result["analysis"]["lines"],16*1024*1024)
+                self.assertEqual(result["sha256"],digest)
             finally:
                 rpc("v7_release_transfer",transfer_ref=ref)
 
