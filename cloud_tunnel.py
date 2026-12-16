@@ -32,6 +32,9 @@ LOCK = threading.Lock()
 STATUS = "disabled"
 PROC = None
 STOP = threading.Event()
+WORKER = None
+# Fixed, bounded restart budget. Never retry provider requests or refresh credentials.
+RECONNECT_DELAYS = (5,15,45)
 
 def official_url(url):
     u = urlsplit(url)
@@ -96,8 +99,64 @@ def child_env(tunnel_id, key):
     env.update(CONTROL_PLANE_TUNNEL_ID=tunnel_id,CONTROL_PLANE_API_KEY=key,MCP_SERVER_URL="http://127.0.0.1:18765/mcp",HEALTH_LISTEN_ADDR="127.0.0.1:18766")
     return env
 
-def worker(cfg):
+def _terminate(proc):
+    if proc.poll() is None:
+        try:proc.terminate()
+        except ProcessLookupError:pass
+    try:proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:proc.kill()
+        except ProcessLookupError:pass
+        proc.wait(timeout=5)
+
+def _run_child(binary,tunnel_id,key):
+    """Supervise one verified tunnel child; no provider dispatch here."""
     global PROC
+    if STOP.is_set():return
+    # No secrets or raw transport logs leave the child process.
+    proc=subprocess.Popen([str(binary),"run","--log.level=info","--log.format=json","--health.listen-addr=127.0.0.1:18766"],env=child_env(tunnel_id,key),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    with LOCK:PROC=proc
+    try:
+        set_status("starting")
+        while not STOP.is_set() and proc.poll() is None and not STOP.wait(5):
+            if proc.poll() is not None:break
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:18766/readyz",timeout=2) as response:
+                    ready=response.status==200
+            except urllib.error.HTTPError as exc:
+                ready=False
+                # Expose only a fixed category, never upstream messages or credentials.
+                body=exc.read(512).decode("utf-8","replace").lower()
+                if "oauth discovery pending" in body: category="oauth_discovery_pending"
+                elif "oauth discovery failed" in body: category="oauth_discovery_failed"
+                elif "mcp probe failed" in body: category="mcp_probe_failed"
+                else: category="readiness_pending"
+                exc.close()
+            except Exception:
+                ready=False
+                category="health_unreachable"
+            else:
+                category="readiness_pending"
+            set_status("ready" if ready else category)
+    finally:
+        try:_terminate(proc)
+        finally:
+            with LOCK:PROC=None
+
+def _supervise(binary,tunnel_id,key):
+    for attempt in range(len(RECONNECT_DELAYS)+1):
+        if STOP.is_set():
+            set_status("stopped");return
+        _run_child(binary,tunnel_id,key)
+        if STOP.is_set():
+            set_status("stopped");return
+        if attempt==len(RECONNECT_DELAYS):
+            set_status("retry_exhausted");return
+        set_status("reconnecting")
+        if STOP.wait(RECONNECT_DELAYS[attempt]):
+            set_status("stopped");return
+
+def worker(cfg):
     tunnel_id,key,url,sha=cfg
     try:
         set_status("verifying_release")
@@ -105,54 +164,27 @@ def worker(cfg):
             raw=response.read(MAX_ARCHIVE+1)
         with tempfile.TemporaryDirectory(prefix="ask-claude-tunnel-") as d:
             binary=unpack_binary(raw,sha,Path(d))
-            if STOP.is_set():
-                set_status("stopped");return
-            # No secrets or raw transport logs leave the child process.
-            proc=subprocess.Popen([str(binary),"run","--log.level=info","--log.format=json","--health.listen-addr=127.0.0.1:18766"],env=child_env(tunnel_id,key),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-            with LOCK:
-                PROC=proc
-            set_status("starting")
-            while not STOP.wait(5) and proc.poll() is None:
-                try:
-                    with urllib.request.urlopen("http://127.0.0.1:18766/readyz",timeout=2) as response:
-                        ready=response.status==200
-                except urllib.error.HTTPError as exc:
-                    ready=False
-                    # Expose only a fixed category, never upstream messages or credentials.
-                    body=exc.read(512).decode("utf-8","replace").lower()
-                    if "oauth discovery pending" in body: category="oauth_discovery_pending"
-                    elif "oauth discovery failed" in body: category="oauth_discovery_failed"
-                    elif "mcp probe failed" in body: category="mcp_probe_failed"
-                    else: category="readiness_pending"
-                    exc.close()
-                except Exception:
-                    ready=False
-                    category="health_unreachable"
-                else:
-                    category="readiness_pending"
-                set_status("ready" if ready else category)
-            if proc.poll() is None:
-                proc.terminate()
-                try:proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill();proc.wait(timeout=5)
-            set_status("stopped" if STOP.is_set() else "tunnel_exited")
+            del raw
+            _supervise(binary,tunnel_id,key)
     except Exception:
-        set_status("blocked")
-    finally:
-        with LOCK: PROC=None
+        set_status("stopped" if STOP.is_set() else "blocked")
 
 def start():
+    global WORKER
     try:
         cfg=configuration()
     except (ValueError,OSError):
         set_status("configuration_required");return
     if cfg is None: return
-    threading.Thread(target=worker,args=(cfg,),daemon=True).start()
+    with LOCK:
+        if STOP.is_set() or WORKER is not None:return
+        WORKER=threading.Thread(target=worker,args=(cfg,),daemon=True,name="cloud-tunnel-supervisor")
+        WORKER.start()
 
 def stop():
     STOP.set()
     with LOCK:
         proc=PROC
     if proc is not None and proc.poll() is None:
-        proc.terminate()
+        try:proc.terminate()
+        except ProcessLookupError:pass
