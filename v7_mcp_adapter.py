@@ -1,0 +1,287 @@
+"""V7 synthetic staging for private MCP. No raw-file provider dispatch."""
+import base64
+import binascii
+import csv
+from decimal import Decimal
+import hashlib
+import importlib.util
+import sys
+import cloud_files
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from pathlib import Path
+from v7_transfer import append_chunk, verify_transfer
+from v7_exchange import manifest
+from v7_file_engine import csv_reference
+from v7_verification import reconcile
+
+CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
+QUOTA = 32 * 1024 * 1024
+MAX_TRANSFERS = 8
+TTL = 600
+LOCK = threading.RLock()
+STATE = {}
+ROOT = tempfile.TemporaryDirectory(prefix="ask-claude-v7-")
+SHA = re.compile(r"[0-9a-f]{64}")
+def enabled():
+    return os.getenv("CLOUD_V7_EXCHANGE") == "approved"
+
+def _prune():
+    for ref, task in list(STATE.items()):
+        if task["expiry"] <= time.monotonic():
+            task["path"].unlink(missing_ok=True)
+            del STATE[ref]
+
+def _get(ref):
+    _prune()
+    if not isinstance(ref, str) or ref not in STATE:
+        raise ValueError("Unknown or expired transfer")
+    return STATE[ref]
+
+def v7_status():
+    with LOCK:
+        _prune()
+        return {"version":"7.0.0-preview.1", "enabled":enabled(), "synthetic_only":True,
+                "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
+                "ttl_seconds":TTL,"raw_provider_dispatch":False,
+                "requires_browser_approval":True,"active_transfers":len(STATE)}
+
+def v7_self_test():
+    """Pure synthetic arithmetic smoke test; no storage, API or network."""
+    fixture={"amount":"300","vat":"45"}
+    matched=reconcile(fixture,{"amount":"300.00","vat":"45.0"},fixture)["passed"]
+    detected=not reconcile({"amount":"299","vat":"45"},fixture,fixture)["passed"]
+    return {"passed":matched and detected,"matched_fixture":matched,
+            "detected_mismatch":detected,"external_calls":0,"scope":"synthetic_in_process"}
+
+def v7_upload_start(size, sha256, synthetic):
+    if synthetic is not True or type(size) is not int or not 0 <= size <= QUOTA:
+        raise ValueError("Only bounded synthetic transfers")
+    if not isinstance(sha256,str) or not SHA.fullmatch(sha256):
+        raise ValueError("Invalid SHA-256")
+    with LOCK:
+        _prune()
+        if len(STATE) >= MAX_TRANSFERS or sum(t["size"] for t in STATE.values())+size > QUOTA:
+            raise ValueError("Staging quota exceeded")
+        ref=secrets.token_urlsafe(32)
+        path=Path(ROOT.name)/ref
+        path.touch(mode=0o600,exist_ok=False)
+        STATE[ref]={"path":path,"size":size,"sha":sha256,"offset":0,"verified":False,
+                    "expiry":time.monotonic()+TTL}
+        return {"transfer_ref":ref,"offset":0,"max_chunk_bytes":CHUNK}
+
+def v7_upload_chunk(transfer_ref, offset, data_base64, sha256):
+    if not isinstance(data_base64,str) or len(data_base64)>4*((CHUNK+2)//3):
+        raise ValueError("Chunk too large")
+    try:
+        raw=base64.b64decode(data_base64,validate=True)
+    except (binascii.Error,ValueError) as exc:
+        raise ValueError("Invalid base64") from exc
+    with LOCK:
+        t=_get(transfer_ref)
+        if t["verified"] or type(offset) is not int or offset!=t["offset"] or offset+len(raw)>t["size"]:
+            raise ValueError("Invalid offset or transfer state")
+        t["offset"]=append_chunk(t["path"],offset,raw,sha256,max_chunk=CHUNK)
+        t["expiry"]=time.monotonic()+TTL
+        return {"offset":t["offset"]}
+
+def v7_resume_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        return {"offset":t["offset"],"size":t["size"],"verified":t["verified"]}
+
+def v7_verify_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        t["verified"]=verify_transfer(t["path"],t["size"],t["sha"])
+        result={"verified":t["verified"],"external_sent":False}
+        if t["verified"]:
+            m=manifest(t["path"],"chatgpt","claude","synthetic")
+            # Internal filename is a bearer reference; never return it in a manifest.
+            m.pop("filename")
+            result["manifest"]=m
+        return result
+
+def _reference(transfer_ref):
+    t=_get(transfer_ref)
+    if not t["verified"]:
+        raise ValueError("Verify transfer first")
+    return csv_reference(t["path"],["amount","vat"])
+
+def v7_csv_reference(transfer_ref):
+    with LOCK:
+        return _reference(transfer_ref)
+
+def v7_triple_verification(transfer_ref, chatgpt, claude):
+    # Caller supplies model totals; never represent them as authenticated provider results.
+    with LOCK:
+        result=reconcile(chatgpt,claude,_reference(transfer_ref)["totals"])
+        result["model_result_provenance"]="caller_supplied_unverified"
+        return result
+
+REVIEW_AMOUNT = re.compile(r"-?[0-9]{1,12}(?:\.[0-9]{1,2})?\Z")
+REVIEW_TOTAL = re.compile(r"-?[0-9]{1,18}(?:\.[0-9]{1,2})?\Z")
+
+def review_totals(values):
+    if not isinstance(values,dict) or set(values)!={"amount","vat"}:
+        raise ValueError("Both totals required")
+    if any(not isinstance(x,str) or not REVIEW_TOTAL.fullmatch(x) for x in values.values()):
+        raise ValueError("Use bounded decimal strings")
+    return {key:str(Decimal(value)) for key,value in values.items()}
+
+def review_inputs(transfer_ref):
+    """Allow only synthetic numeric CSV aggregates, never raw file text."""
+    with LOCK:
+        t=_get(transfer_ref)
+        if not t["verified"] or t["size"]>128*1024:
+            raise ValueError("Verified small numeric synthetic CSV required")
+        groups=[{"amount":Decimal(0),"vat":Decimal(0)} for _ in range(2)]
+        count=0
+        with t["path"].open(encoding="utf-8-sig",newline="") as stream:
+            reader=csv.reader(stream,strict=True)
+            if next(reader,None)!=["amount","vat"]:
+                raise ValueError("Exact numeric header required")
+            for row in reader:
+                if len(row)!=2 or not all(REVIEW_AMOUNT.fullmatch(x) for x in row):
+                    raise ValueError("Numeric rows only")
+                if count>=1000:
+                    raise ValueError("Review row limit")
+                for key,value in zip(("amount","vat"),row):
+                    groups[count%2][key]+=Decimal(value)
+                count+=1
+        if count<4:
+            raise ValueError("At least two rows per aggregate bucket required")
+        reference=_reference(transfer_ref)["totals"]
+        return {"groups":[{k:str(v) for k,v in g.items()} for g in groups],
+                "reference":reference,"sha256":t["sha"]}
+
+# Treat source and configuration files as literal UTF-8 text, never execute.
+TEXT_ALIASES=frozenset(("log","sql","yaml","yml","ini","cfg","toml","html","css",
+                        "py","js","ts","java","c","cpp","cs","sh","ps1","r"))
+
+def media_readiness():
+    """Non-secret preflight only; model hashes are checked during actual use."""
+    import cloud_media
+    modules={name:importlib.util.find_spec(name) is not None for name in
+             ("numpy","tesserocr","pypdfium2","pywhispercpp","imageio_ffmpeg")}
+    assets={name:(cloud_media.ASSETS/name).is_file() for name in cloud_media.ASSET_HASHES}
+    try:
+        executable=cloud_media.ffmpeg_executable()
+        decoder=bool(executable)
+    except (ValueError,OSError,RuntimeError):
+        decoder=False
+    return {"media_enabled":cloud_files.media_enabled(),
+            "ffmpeg_available":decoder,"modules_present":modules,"model_files_present":assets,
+            "ocr_prerequisites_present":modules["tesserocr"] and assets["eng.traineddata"] and assets["ara.traineddata"],
+            "speech_prerequisites_present":decoder and modules["numpy"] and modules["pywhispercpp"] and assets["ggml-tiny-q5_1.bin"],
+            "asset_hashes_verified_on_use":True}
+
+def v7_file_capabilities():
+    caps=cloud_files.capabilities()
+    native=dict(caps["formats"])
+    missing={}
+    for module,formats in (("xlrd",("xls",)),("pypdf",("pdf",)),
+                           ("PIL",("png","jpg","jpeg","webp","gif","bmp","tif","tiff"))):
+        if importlib.util.find_spec(module) is None:
+            for ext in formats:
+                missing[ext]=module
+                native.pop(ext,None)
+    return {"synthetic_only":True,"worker_platform_supported":sys.platform.startswith("linux"),
+            "native_formats":native,"plain_text_formats":sorted(TEXT_ALIASES),
+            "missing_python_dependencies":missing,
+            "media_readiness":media_readiness() if caps["media_enabled"] else {"media_enabled":False},
+            "max_staged_bytes":QUOTA,"max_analysis_bytes":caps["max_upload_bytes"],
+            "analysis_scope":"bounded previews; not full-document semantic analysis",
+            "limitations":caps["limitations"],"external_provider_calls":0}
+
+def v7_analyze_file(transfer_ref,format):
+    """Run staged synthetic bytes through the existing isolated parser."""
+    if not sys.platform.startswith("linux"):
+        raise ValueError("Isolated analysis worker requires Linux")
+    if not isinstance(format,str) or not re.fullmatch(r"[a-z0-9]{1,12}",format):
+        raise ValueError("Invalid format")
+    caps=v7_file_capabilities()
+    parser_format="txt" if format in TEXT_ALIASES else format
+    if parser_format not in caps["native_formats"]:
+        raise ValueError("Unsupported format/dependency")
+    with LOCK:
+        t=_get(transfer_ref)
+        if not t["verified"] or not 0<t["size"]<=caps["max_analysis_bytes"]:
+            raise ValueError("Verify file and check parser limit")
+        expected=t["sha"]
+        raw=t["path"].read_bytes()
+        if hashlib.sha256(raw).hexdigest()!=expected:
+            raise ValueError("Staging integrity failed")
+        if cloud_files.async_format(parser_format):
+            if not caps["media_readiness"]["speech_prerequisites_present"]:
+                raise ValueError("Speech runtime/model unavailable")
+            if "audio_ref" in t:
+                if t["audio_format"]!=parser_format:
+                    raise ValueError("Transfer already bound to another audio format")
+                return {"status":"queued_or_completed","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
+            queued=cloud_files.queue_audio(parser_format,raw)
+            t.update(audio_ref=queued["file_ref"],audio_format=parser_format,expiry=time.monotonic()+TTL)
+            return {"status":"processing","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
+    result=cloud_files.bounded_analyze(parser_format,raw)
+    if result.get("sha256")!=expected or result.get("external_calls")!=0:
+        raise ValueError("Unexpected worker result")
+    result.update(requested_format=format,parser_format=parser_format,
+                  data_scope="synthetic",analysis_kind="bounded_preview")
+    return result
+
+def v7_audio_result(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        if "audio_ref" not in t:
+            raise ValueError("No staged audio job")
+        response=cloud_files.result(t["audio_ref"])
+        result={"status":response["status"],"transfer_ref":transfer_ref,"external_calls":0}
+        if response["status"]=="completed":
+            data=response["result"]
+            if data.get("sha256")!=t["sha"] or data.get("external_calls")!=0 or data.get("synthetic_only") is not True:
+                raise ValueError("Unexpected speech worker result")
+            result["analysis"]=data["analysis"]
+            result["format"]=t["audio_format"]
+        elif response["status"]=="failed":
+            result["reason"]="resource or format limit; no automatic retry"
+        return result
+
+def v7_release_transfer(transfer_ref):
+    with LOCK:
+        t=_get(transfer_ref)
+        t["path"].unlink(missing_ok=True)
+        # Drop only the job tied to this private transfer.
+        if "audio_ref" in t:
+            with cloud_files.LOCK:
+                cloud_files.STATE.pop(t["audio_ref"],None)
+        del STATE[transfer_ref]
+        return {"released":True}
+
+CALLS={f.__name__:f for f in (v7_status,v7_self_test,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
+    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_audio_result,v7_release_transfer)}
+S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
+REF={"transfer_ref":S}
+TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","vat"],"additionalProperties":False}
+def schema(name,description,props):
+    return {"name":name,"description":description,"inputSchema":{"type":"object",
+        "properties":props,"required":list(props),"additionalProperties":False},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_self_test","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result"},
+                       "destructiveHint":name=="v7_release_transfer"}}
+TOOLS=[
+    schema("v7_status","Private V7 synthetic staging status.",{}),
+    schema("v7_self_test","Run pure synthetic reconciliation smoke test without external calls.",{}),
+    schema("v7_upload_start","Reserve temporary staging for synthetic data only.",{"size":I,"sha256":S,"synthetic":B}),
+    schema("v7_upload_chunk","Append verified synthetic bytes; no provider transmission.",{**REF,"offset":I,"data_base64":S,"sha256":S}),
+    schema("v7_resume_transfer","Read current offset.",REF),
+    schema("v7_verify_transfer","Verify complete staged file and return exchange metadata only.",REF),
+    schema("v7_csv_reference","Compute local totals for synthetic amount,vat CSV.",REF),
+    schema("v7_triple_verification","Compare caller-supplied model totals with local CSV totals; no model call.",{**REF,"chatgpt":TOTALS,"claude":TOTALS}),
+    schema("v7_file_capabilities","List configured bounded synthetic file parsers and text aliases.",{}),
+    schema("v7_analyze_file","Analyze verified staged synthetic bytes in a bounded worker; no external provider calls.",{**REF,"format":S}),
+    schema("v7_audio_result","Poll staged asynchronous synthetic audio job; no remote provider.",REF),
+    schema("v7_release_transfer","Delete temporary staged data.",REF),
+]
