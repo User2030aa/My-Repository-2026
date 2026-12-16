@@ -7,7 +7,7 @@ import os
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import v7_mcp_adapter as v7
 
-VERSION="7.0.0-local-preview.1"
+VERSION="7.0.0-local-preview.2"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
 LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
