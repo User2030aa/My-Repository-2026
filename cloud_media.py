@@ -60,11 +60,23 @@ def ocr_pdf(raw,pages):
     finally:doc.close()
     return result
 
+def ffmpeg_executable():
+    try:
+        import imageio_ffmpeg
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except ImportError:
+        # Opt-in system package fallback for controlled Linux hosts only.
+        # Never accept executable paths supplied through MCP or file contents.
+        if os.getenv("CLOUD_SYSTEM_FFMPEG")=="approved" and sys.platform.startswith("linux"):
+            path=Path("/usr/bin/ffmpeg")
+            if path.is_file() and os.access(path,os.X_OK):
+                return str(path)
+        raise ValueError("Reviewed FFmpeg runtime unavailable")
+
 def ffmpeg(raw,ext,opts,allow_empty=False):
-    import imageio_ffmpeg
     # All input bytes come from a pipe, with only that protocol allowed.
     # Force one known demuxer; never honor playlists, URLs or user arguments.
-    command=[imageio_ffmpeg.get_ffmpeg_exe(),"-hide_banner","-loglevel","error","-nostdin",
+    command=[ffmpeg_executable(),"-hide_banner","-loglevel","error","-nostdin",
         "-protocol_whitelist","pipe","-format_whitelist",AUDIO_FORMATS[ext]+(",mp4,m4a,3gp,3g2,mj2" if AUDIO_FORMATS[ext]=="mov" else ",webm" if AUDIO_FORMATS[ext]=="matroska" else ""),
         "-threads","1","-filter_threads","1","-filter_complex_threads","1","-max_alloc","33554432","-f",AUDIO_FORMATS[ext],"-i","pipe:0"]+opts+["pipe:1"]
     p=subprocess.run(command,input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=8)
