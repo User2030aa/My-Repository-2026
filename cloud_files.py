@@ -1,12 +1,15 @@
 """Synthetic-only file preview. No file paths, URLs, persistent files, or model calls."""
-import base64, csv, hashlib, io, json, math, os, re, secrets, subprocess, sys, threading, time, zipfile
+import base64, csv, hashlib, io, json, math, os, re, secrets, signal, subprocess, sys, threading, time, zipfile
 from decimal import Decimal, InvalidOperation
 from email.parser import BytesParser
 from email.policy import default
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
-MAX_BYTES=1024*1024
+def media_enabled():
+    return os.getenv("CLOUD_MEDIA_PREVIEW")=="approved"
+def upload_limit(): return (5 if media_enabled() else 1)*1024*1024
+MAX_BYTES=5*1024*1024 # absolute upper bound; upload_limit applies the feature gate
 MAX_INLINE=96*1024
 MAX_ZIP_BYTES=8*1024*1024
 MAX_TEXT=2500
@@ -24,10 +27,15 @@ STATE={}
 LOCK=threading.RLock()
 SLOTS=threading.BoundedSemaphore(1)
 
+def formats():
+    if not media_enabled():return KINDS.copy()
+    from cloud_media import MEDIA_FORMATS
+    return {**KINDS,**{k:"Image statistics and first-frame OCR" for k in ("png","jpg","jpeg","webp","gif","bmp","tif","tiff")},**MEDIA_FORMATS,"pdf":"Text and bounded scanned PDF OCR","wav":"Audio metadata and transcription preview"}
 def capabilities():
-    return {"synthetic_only":True,"formats":KINDS,"max_upload_bytes":MAX_BYTES,"max_inline_bytes":MAX_INLINE,
+    return {"synthetic_only":True,"formats":formats(),"max_upload_bytes":upload_limit(),"max_inline_bytes":MAX_INLINE,
             "ttl_seconds":TTL,"cloud_provider_calls":0,"raw_retention":False,
-            "limitations":["No OCR, visual interpretation, audio transcription, or video analysis",
+            "media_enabled":media_enabled(),
+            "limitations":[("OCR English/Arabic, first image frame and up to two scanned PDF pages; first 10 seconds for audio and video; no full semantic video analysis" if media_enabled() else "No OCR, visual interpretation, audio transcription, or video analysis"),
               "No password-protected documents, macros, embedded objects, executables, archives, legacy DOC/PPT",
               "Office formulas are not executed; cached values only",
               "Text output capped; no reading external links or Windows paths",
@@ -136,7 +144,7 @@ def office(raw,ext):
         return {"pages":sum(lname(e.tag)=="page" for e in root.iter()),**text_summary(doc_text(root))}
 
 def analyze(ext,raw):
-    if ext not in KINDS or not 0<len(raw)<=MAX_BYTES:raise ValueError("size or format")
+    if ext not in formats() or not 0<len(raw)<=upload_limit():raise ValueError("size or format")
     if ext in ("csv","tsv"):
         s=raw.decode("utf-8-sig");result=table_summary(csv.reader(io.StringIO(s),delimiter="\t" if ext=="tsv" else ",",strict=True))
     elif ext in ("txt","md"):
@@ -171,10 +179,20 @@ def analyze(ext,raw):
         if reader.is_encrypted or len(reader.pages)>30:raise ValueError("encrypted or large PDF")
         pages=[page.extract_text() or "" for page in reader.pages]
         result={"pages":len(pages),"ocr_performed":False,**text_summary("\n".join(pages))}
+        if media_enabled() and any(not s.strip() for s in pages):
+            import cloud_media
+            ocr=cloud_media.ocr_pdf(raw,pages)
+            result.update(ocr_performed=any(r.get("ocr_performed") for r in ocr),ocr_pages=ocr,ocr_page_limit=2)
     elif ext=="wav":
         import wave
         with wave.open(io.BytesIO(raw)) as w:
             result={"channels":w.getnchannels(),"rate_hz":w.getframerate(),"duration_seconds":round(w.getnframes()/w.getframerate(),3),"transcription":False}
+        if media_enabled():
+            import cloud_media
+            result.update(cloud_media.audio(raw,ext))
+    elif ext not in KINDS and media_enabled():
+        import cloud_media
+        result=cloud_media.video(raw,ext) if ext in cloud_media.VIDEO_FORMATS else cloud_media.audio(raw,ext)
     else:
         from PIL import Image, ImageStat
         Image.MAX_IMAGE_PIXELS=4_000_000
@@ -184,17 +202,56 @@ def analyze(ext,raw):
             frames=getattr(im,"n_frames",1)
             im.seek(0); rgb=im.convert("RGB")
             result={"width":im.width,"height":im.height,"frames":frames,"first_frame_rgb_mean":[round(x,2) for x in ImageStat.Stat(rgb).mean],"ocr_performed":False}
+            if media_enabled():
+                import cloud_media
+                result.update(cloud_media.ocr_image(rgb))
     return {"format":ext,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),"synthetic_only":True,"analysis":result,"external_calls":0}
 
+def _rss_tree_kib(pid):
+    # Linux: bound resident memory across worker and any decoder children.
+    # A failed probe is treated as zero only for a process that has already exited.
+    try:
+        with open(f"/proc/{pid}/status") as stat:
+            rss=next((int(line.split()[1]) for line in stat if line.startswith("VmRSS:")),0)
+        with open(f"/proc/{pid}/task/{pid}/children") as childfile:
+            children=[int(x) for x in childfile.read().split()]
+        return rss+sum(_rss_tree_kib(c) for c in children)
+    except FileNotFoundError:return 0
+
+def _media_worker(command,raw,env):
+    proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
+    done=threading.Event()
+    def monitor():
+        while not done.wait(.05):
+            try:
+                if _rss_tree_kib(proc.pid)>300*1024:
+                    os.killpg(proc.pid,signal.SIGKILL);return
+            except (OSError,ValueError):return
+    thread=threading.Thread(target=monitor,daemon=True);thread.start()
+    try:
+        out,_=proc.communicate(raw,timeout=28)
+        return proc.returncode,out
+    except subprocess.TimeoutExpired:
+        try:os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError:pass
+        proc.communicate()
+        raise
+    finally:done.set();thread.join(timeout=.2)
+
 def bounded_analyze(ext,raw):
-    if ext not in KINDS or not 0<len(raw)<=MAX_BYTES:raise ValueError("size or type")
+    if ext not in formats() or not 0<len(raw)<=upload_limit():raise ValueError("size or type")
     if not SLOTS.acquire(blocking=False):raise ValueError("busy")
     try:
         # Pass bytes via stdin, not argv, logs, paths, or environment. No cloud keys in worker.
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
-        r=subprocess.run([sys.executable,"-I",os.path.abspath(__file__),ext],input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=12,check=False)
-        if r.returncode or len(r.stdout)>64*1024:raise ValueError("analysis rejected or resource limit")
-        return json.loads(r.stdout)
+        if media_enabled():env.update(CLOUD_MEDIA_PREVIEW="approved",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1")
+        command=[sys.executable,"-I",os.path.abspath(__file__),ext]
+        if media_enabled():code,out=_media_worker(command,raw,env)
+        else:
+            r=subprocess.run(command,input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=12,check=False)
+            code,out=r.returncode,r.stdout
+        if code or len(out)>64*1024:raise ValueError("analysis rejected or resource limit")
+        return json.loads(out)
     except (subprocess.TimeoutExpired,OSError,ValueError):raise ValueError("File rejected or exceeds supported limits") from None
     finally:SLOTS.release()
 
@@ -218,7 +275,7 @@ def pending(ref):
         return t["csrf"]
 
 def upload(ref,csrf,content_type,body):
-    if len(body)>MAX_BYTES+8192 or len(content_type)>200 or "\r" in content_type or "\n" in content_type:raise ValueError("body")
+    if len(body)>upload_limit()+8192 or len(content_type)>200 or "\r" in content_type or "\n" in content_type:raise ValueError("body")
     msg=BytesParser(policy=default).parsebytes(b"Content-Type: "+content_type.encode("ascii")+b"\r\nMIME-Version: 1.0\r\n\r\n"+body)
     if not msg.is_multipart() or msg.get_content_type()!="multipart/form-data":raise ValueError("multipart")
     fields={}; ext=None
@@ -266,8 +323,12 @@ def safe_metrics(ref):
 if __name__=="__main__":
     try:
         import resource
-        resource.setrlimit(resource.RLIMIT_AS,(256*1024*1024,256*1024*1024))
-        resource.setrlimit(resource.RLIMIT_CPU,(6,7))
-        data=sys.stdin.buffer.read(MAX_BYTES+1)
+        # Trusted sibling modules are loaded only from the repository, not CWD or user input.
+        sys.path.insert(0,os.path.dirname(os.path.abspath(__file__)))
+        cap=(768 if media_enabled() else 256)*1024*1024
+        resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+        resource.setrlimit(resource.RLIMIT_AS,(cap,cap))
+        resource.setrlimit(resource.RLIMIT_CPU,((20,21) if media_enabled() else (6,7)))
+        data=sys.stdin.buffer.read(upload_limit()+1)
         print(json.dumps(analyze(sys.argv[1],data),ensure_ascii=False,allow_nan=False))
     except Exception:sys.exit(2)
