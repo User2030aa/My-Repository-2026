@@ -120,17 +120,22 @@ def approve(ref,csrf,sha):
         task["status"]="sending"; prompt=task["prompt"]
     # No retries. Never send raw files. Browser action is the only dispatch path.
     try:
-        req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps({"model":MODEL,"max_tokens":512,"messages":[{"role":"user","content":prompt}]}).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
+        req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps({"model":MODEL,"max_tokens":2048,"messages":[{"role":"user","content":prompt}]}).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
         with urllib.request.urlopen(req,timeout=25) as response:
-            data=json.loads(response.read(65536))
-        result="\n".join(x["text"] for x in data["content"] if x.get("type")=="text")
+            data=json.loads(response.read(1048576))
+        result="\n".join(x["text"] for x in data["content"] if isinstance(x,dict) and x.get("type")=="text" and isinstance(x.get("text"),str)).strip()
+        if not result:
+            print("cloud_private provider_empty_text",flush=True)
+            with LOCK:
+                task=get(ref); task.update(status="failed",error="empty_provider_text")
+            return {"status":"failed","reason":"empty_provider_text","retry":False}
         with LOCK:
-            task=get(ref); task.update(status="completed",answer=result)
+            task=get(ref); task.update(status="partial" if data.get("stop_reason")=="max_tokens" else "completed",answer=result,stop_reason=data.get("stop_reason"))
     except Exception:
         with LOCK:
             if ref in STATE: STATE[ref]["status"]="failed"
         return {"status":"failed","retry":False}
-    return {"status":"completed"}
+    return {"status":"partial" if data.get("stop_reason")=="max_tokens" else "completed"}
 def parse_review_answer(answer):
     # Accept strict JSON or a single enclosing Markdown JSON fence only.
     # Do not search prose for fragments, infer values, or fabricate results.
@@ -157,8 +162,12 @@ def confirm(ref,sha):
         task=get(ref)
         if not secrets.compare_digest(task.get("sha",""),sha): raise ValueError("Preview mismatch")
         status=task["status"]
-        result={"report_ref":ref,"status":status,"external_sent":status in ("completed","failed","sending")}
-        if status!="completed": return result
+        result={"report_ref":ref,"status":status,"external_sent":status in ("completed","partial","failed","sending")}
+        if status=="partial":
+            result["claude_response"]=task["answer"]; result["reason"]="max_tokens"; return result
+        if status!="completed":
+            if task.get("error"): result["reason"]=task["error"]
+            return result
         if "reference" not in task:
             result["claude_response"]=task["answer"]; return result
         result["metrics"]={}
