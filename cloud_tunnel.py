@@ -20,6 +20,12 @@ import urllib.request
 import zipfile
 
 VERSION = "v0.0.23"
+# Official SHA256SUMS.txt (manifest SHA256:
+# 067f738e45f773e454f91640feb905409df5c53752037ca0d1b22637e4b1a97e).
+RELEASE_HASHES = {
+    "x86_64": ("amd64", "efec9415c4a565f569d93cb535782428bf53d0ec9566afbb80a352e8525c192f"),
+    "aarch64": ("arm64", "eb2613d8d6dbcfdb6ed1babf9e7cedb031a4294e9ebddeead74b59621a06787a"),
+}
 MAX_ARCHIVE = 120 * 1024 * 1024
 LOCK = threading.Lock()
 STATUS = "disabled"
@@ -45,13 +51,18 @@ def configuration(env=None):
         raise ValueError("Private loopback is not enabled")
     tunnel_id = env.get("CLOUD_CONTROL_PLANE_TUNNEL_ID", "")
     key = env.get("CLOUD_CONTROL_PLANE_API_KEY", "")
-    url = env.get("CLOUD_TUNNEL_ARCHIVE_URL", "")
-    sha = env.get("CLOUD_TUNNEL_ARCHIVE_SHA256", "").lower()
+    release = RELEASE_HASHES.get(platform.machine())
+    if not release:
+        raise ValueError("Unsupported Linux architecture")
+    arch, expected = release
+    default_url = f"https://github.com/openai/tunnel-client/releases/download/{VERSION}/tunnel-client-{VERSION}-linux-{arch}.zip"
+    url = env.get("CLOUD_TUNNEL_ARCHIVE_URL", default_url)
+    sha = env.get("CLOUD_TUNNEL_ARCHIVE_SHA256", expected).lower()
     if not re.fullmatch(r"tunnel_(?:[a-z0-9]{4}_)?[a-z0-9]{32}", tunnel_id) or not key:
         raise ValueError("Separate tunnel and runtime key required")
     if tunnel_id == env.get("CONTROL_PLANE_TUNNEL_ID"):
         raise ValueError("Do not reuse another tunnel")
-    if not official_url(url) or not re.fullmatch(r"[a-f0-9]{64}", sha):
+    if not official_url(url) or not secrets.compare_digest(sha, expected):
         raise ValueError("Official pinned release archive and SHA256 required")
     return tunnel_id, key, url, sha
 
