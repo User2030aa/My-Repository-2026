@@ -4,6 +4,8 @@ import cloud_private as p
 class PrivateTests(unittest.TestCase):
  def setUp(self):
   p.STATE.clear()
+  legacy=patch.dict('os.environ',{'CLOUD_V7_EXCHANGE':'disabled'})
+  legacy.start();self.addCleanup(legacy.stop)
  def task(self):
   return p.blind_inputs(["amount,vat\n100,15\n200,30","amount,vat\n110,16.5\n195,29.25"],True)
  def preview(self):
