@@ -11,7 +11,7 @@ Set CLOUD_V7_EXCHANGE=approved on the private test host. Keep the public demo
 unchanged. Start the existing private service, then list tools over its authorized
 MCP connection. Leave the feature off in production pending review.
 
-1. v7_status: inspect available limits and status.
+1. v7_status: inspect available limits and status. v7_self_test executes an in-process synthetic numeric smoke test without any API call. The existing bridge_status exposes preview version, enabled flag, tool count and smoke-test result.
 2. v7_upload_start: provide size, SHA-256, and synthetic=true.
 3. v7_upload_chunk: use sequential offsets, base64 chunks up to 65536 bytes and a
    SHA-256 per chunk. After a lost response, use v7_resume_transfer.
@@ -33,7 +33,7 @@ and deployment are separate outstanding work.
 
 From the repository root:
 
-    python -m unittest -v test_v7_mcp_adapter test_v7_transfer test_v7_verification test_v7_file_engine test_cloud_private test_cloud_preview test_cloud_files test_v7_media
+    python -m unittest -v test_v7_mcp_adapter test_v7_transfer test_v7_verification test_v7_file_engine test_cloud_private test_cloud_preview test_cloud_files test_v7_media test_v7_release
 
-The development test run passed 46 tests using Python 3.12 and synthetic fixtures.
+The development test run passed 47 tests using Python 3.12 and synthetic fixtures.
 The staged MCP path tested 23 native baseline formats and 19 text-only aliases, and a 2,240,000-byte chunked transfer (staging succeeds; the baseline 1 MiB parser limit still applies). The staged media path additionally decoded WAV, MP3, M4A, AAC, FLAC, OGG, MP4, MOV and WEBM (silence and generated video); eight new native extensions plus the baseline WAV. Async job binding was tested with a mock. OCR and real speech transcription require missing model assets/dependencies and were not verified; native Windows worker remains untested. The branch incorporates the latest main provider response limits, empty-text failures and partial-response handling. Existing provider tests mock external responses; no live Claude request was made.
