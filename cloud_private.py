@@ -202,7 +202,7 @@ def export_report(ref):
             result.update(formats=["JSON","CSV","HTML","XLSX","DOCX","PDF"],download_page=BASE+"/private-report/"+ref,download_expires_in=max(0,int(task["expiry"]-time.monotonic())))
         return result
 def bridge_status():
-    return {"version":VERSION,"transport":"secure tunnel required","data":("synthetic comparisons; public non-confidential file analysis only" if cloud_files.public_enabled() else "synthetic only"),"live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
+    return {"version":("7.0.0-preview.1" if v7.enabled() else VERSION),"v7_exchange_enabled":v7.enabled(),"v7_tool_count":len(v7.TOOLS)+len(V7_REVIEW_TOOLS) if v7.enabled() else 0,"v7_scope":"synthetic_staging_only" if v7.enabled() else "disabled","v7_self_test":v7.v7_self_test() if v7.enabled() else None,"transport":"secure tunnel required","data":("synthetic comparisons; public non-confidential file analysis only" if cloud_files.public_enabled() else "synthetic only"),"live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
 def next_inputs(report_ref,batch):
     with LOCK:
         task=get(report_ref)
@@ -324,7 +324,7 @@ def rpc(message):
                     t["description"]="Synthetic files, or explicitly attested public non-confidential files (synthetic=false, public_data=true). No personal data; no Claude send."
         return {"jsonrpc":"2.0","id":ident,"result":{"tools":available}}
     if method=="initialize":
-        r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":VERSION};return r
+        r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":"7.0.0-preview.1" if v7.enabled() else VERSION};return r
     if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
     try:
         name=p["name"]
