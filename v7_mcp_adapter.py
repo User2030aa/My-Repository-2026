@@ -21,7 +21,7 @@ from v7_exchange import manifest
 from v7_file_engine import csv_reference, STREAM_FORMATS, STREAM_MAX_BYTES, STREAM_MAX_CELLS, STREAM_MAX_LINE
 from v7_verification import reconcile
 
-VERSION = "7.0.0-preview.4"
+VERSION = "7.0.0-preview.5"
 CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
 QUOTA = 32 * 1024 * 1024
 MAX_TRANSFERS = 8
