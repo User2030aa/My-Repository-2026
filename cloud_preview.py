@@ -7,6 +7,7 @@ from shared_v6 import report as shared_report, scope as shared_scope
 import cloud_private
 import cloud_tunnel
 import cloud_files
+import cloud_report
 
 PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a personal computer is off."
 LOCK = threading.Lock()
@@ -112,7 +113,38 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(200,self.page(body))
         except (ValueError,UnicodeError,KeyError,TypeError):
             self.send_page(400,"Invalid, expired, or unsupported synthetic file","text/plain")
+    def private_report(self):
+        if os.getenv("CLOUD_PRIVATE_LOOPBACK")!="enabled" or not cloud_private.parity_enabled():
+            self.send_page(404,"Not found","text/plain");return
+        if not self.authorized():return
+        parts=self.path.removeprefix("/private-report/").split("/")
+        if not 1<=len(parts)<=2 or not parts[0] or "?" in self.path:
+            self.send_page(404,"Not found","text/plain");return
+        try:
+            report=cloud_private.export_report(parts[0])
+            if len(parts)==1:
+                body="<h2>تنزيل المقارنة الاصطناعية</h2><p>التقرير مؤقت ولا يحتوي ملفات أصلية. القيم غير المتحققة ليست مؤكدة. PDF باللغة الإنجليزية فقط.</p><ul>"
+                for fmt in cloud_report.FORMATS:
+                    body+='<li><a href="/private-report/'+html.escape(parts[0],quote=True)+'/'+fmt+'">'+fmt.upper()+'</a></li>'
+                self.send_page(200,self.page(body+"</ul>"));return
+            fmt=parts[1]
+            if fmt not in cloud_report.FORMATS:raise ValueError()
+            data=cloud_report.render(report,fmt)
+            if len(data)>1024*1024:raise ValueError()
+            self.send_response(200)
+            self.send_header("Content-Type",cloud_report.FORMATS[fmt])
+            self.send_header("Content-Disposition",'attachment; filename="AskClaude_Synthetic_Report.'+fmt+'"')
+            self.send_header("Cache-Control","no-store")
+            self.send_header("X-Content-Type-Options","nosniff")
+            self.send_header("X-Frame-Options","DENY")
+            self.send_header("Referrer-Policy","no-referrer")
+            self.send_header("Content-Security-Policy","default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+            self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
+        except (KeyError,ValueError,TypeError,UnicodeError):
+            self.send_page(400,"Invalid or expired report","text/plain")
     def do_GET(self):
+        if self.path.startswith("/private-report/"):
+            self.private_report();return
         if self.path.startswith("/file-upload/"):
             self.file_upload();return
         if self.path.startswith("/private-review/"):
