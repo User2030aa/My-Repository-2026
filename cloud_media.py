@@ -76,9 +76,9 @@ def ffmpeg(raw,ext,opts,allow_empty=False):
 def speech_enabled():
     return os.getenv("CLOUD_SPEECH_PREVIEW")=="approved"
 
-def transcript_pcm(pcm):
+def transcript_pcm(pcm,limit=MAX_SECONDS):
     import numpy as np
-    if len(pcm)%2 or len(pcm)>MAX_SECONDS*16000*2:raise ValueError("audio sample limit")
+    if len(pcm)%2 or len(pcm)>limit*16000*2:raise ValueError("audio sample limit")
     if not pcm:return {"transcription":False,"transcript_reason":"no decodable audio track"}
     samples=np.frombuffer(pcm,dtype="<i2").astype(np.float32)/32768
     seconds=round(len(samples)/16000,3)
@@ -97,8 +97,10 @@ def transcript_pcm(pcm):
             "transcript_warning":"Experimental automatic transcription; may be inaccurate or hallucinated, especially for Arabic."}
 
 def audio(raw,ext,optional=False):
-    pcm=ffmpeg(raw,ext,["-t",str(MAX_SECONDS),"-map","0:a:0","-vn","-sn","-dn","-ac","1","-ar","16000","-f","s16le"],allow_empty=optional)
-    return {**transcript_pcm(pcm),"audio_preview_max_seconds":MAX_SECONDS}
+    limit=30 if os.getenv("CLOUD_ASYNC_SPEECH_PREVIEW")=="approved" else MAX_SECONDS
+    pcm=ffmpeg(raw,ext,["-t",str(limit+0.1),"-map","0:a:0","-vn","-sn","-dn","-ac","1","-ar","16000","-f","s16le"],allow_empty=optional)
+    truncated=len(pcm)>limit*16000*2
+    return {**transcript_pcm(pcm[:limit*16000*2],limit),"audio_preview_max_seconds":limit,"audio_truncated":truncated,"decoded_audio_complete":bool(pcm) and not truncated}
 
 def video(raw,ext):
     from PIL import Image,ImageChops,ImageStat
