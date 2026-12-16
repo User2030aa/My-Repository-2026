@@ -1,0 +1,13 @@
+-r requirements-files.txt
+pypdfium2==5.13.0
+tesserocr==2.13.0
+imageio-ffmpeg==0.8.2
+pywhispercpp==1.5.1
+numpy==2.5.5
+requests==2.34.2
+tqdm==4.70.2
+platformdirs==4.15.1
+charset-normalizer==3.5.3
+idna==3.22
+urllib3==2.8.1
+certifi==2026.11.20
