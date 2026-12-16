@@ -1,6 +1,8 @@
 """V7 synthetic staging for private MCP. No raw-file provider dispatch."""
 import base64
 import binascii
+import csv
+from decimal import Decimal
 import hashlib
 import os
 import re
@@ -109,6 +111,42 @@ def v7_triple_verification(transfer_ref, chatgpt, claude):
         result=reconcile(chatgpt,claude,_reference(transfer_ref)["totals"])
         result["model_result_provenance"]="caller_supplied_unverified"
         return result
+
+REVIEW_AMOUNT = re.compile(r"-?[0-9]{1,12}(?:\.[0-9]{1,2})?\Z")
+REVIEW_TOTAL = re.compile(r"-?[0-9]{1,18}(?:\.[0-9]{1,2})?\Z")
+
+def review_totals(values):
+    if not isinstance(values,dict) or set(values)!={"amount","vat"}:
+        raise ValueError("Both totals required")
+    if any(not isinstance(x,str) or not REVIEW_TOTAL.fullmatch(x) for x in values.values()):
+        raise ValueError("Use bounded decimal strings")
+    return {key:str(Decimal(value)) for key,value in values.items()}
+
+def review_inputs(transfer_ref):
+    """Allow only synthetic numeric CSV aggregates, never raw file text."""
+    with LOCK:
+        t=_get(transfer_ref)
+        if not t["verified"] or t["size"]>128*1024:
+            raise ValueError("Verified small numeric synthetic CSV required")
+        groups=[{"amount":Decimal(0),"vat":Decimal(0)} for _ in range(2)]
+        count=0
+        with t["path"].open(encoding="utf-8-sig",newline="") as stream:
+            reader=csv.reader(stream,strict=True)
+            if next(reader,None)!=["amount","vat"]:
+                raise ValueError("Exact numeric header required")
+            for row in reader:
+                if len(row)!=2 or not all(REVIEW_AMOUNT.fullmatch(x) for x in row):
+                    raise ValueError("Numeric rows only")
+                if count>=1000:
+                    raise ValueError("Review row limit")
+                for key,value in zip(("amount","vat"),row):
+                    groups[count%2][key]+=Decimal(value)
+                count+=1
+        if count<4:
+            raise ValueError("At least two rows per aggregate bucket required")
+        reference=_reference(transfer_ref)["totals"]
+        return {"groups":[{k:str(v) for k,v in g.items()} for g in groups],
+                "reference":reference,"sha256":t["sha"]}
 
 def v7_release_transfer(transfer_ref):
     with LOCK:
