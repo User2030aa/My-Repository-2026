@@ -102,5 +102,58 @@ class V7MCPTests(unittest.TestCase):
             finally:
                 rpc("v7_release_transfer",transfer_ref=ref)
 
+    def test_staged_multiformat_analysis(self):
+        from test_cloud_files import fixture
+        import cloud_files
+        flags={"CLOUD_V7_EXCHANGE":"approved","CLOUD_MEDIA_PREVIEW":"disabled"}
+        with patch.dict(os.environ,flags),patch("urllib.request.urlopen") as send:
+            bad,caps=rpc("v7_file_capabilities")
+            self.assertFalse(bad)
+            self.assertEqual(set(caps["native_formats"]),set(cloud_files.KINDS))
+            fixtures=[(ext,fixture(ext)) for ext in cloud_files.KINDS]
+            fixtures.extend((ext,b"raise RuntimeError('Never execute this synthetic source')") for ext in caps["plain_text_formats"])
+            for ext,raw in fixtures:
+                with self.subTest(ext=ext):
+                    ref=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)[1]["transfer_ref"]
+                    try:
+                        self.assertTrue(rpc("v7_analyze_file",transfer_ref=ref,format=ext)[0])
+                        rpc("v7_upload_chunk",transfer_ref=ref,offset=0,data_base64=base64.b64encode(raw).decode(),sha256=sha(raw))
+                        rpc("v7_verify_transfer",transfer_ref=ref)
+                        bad,result=rpc("v7_analyze_file",transfer_ref=ref,format=ext)
+                        self.assertFalse(bad,result)
+                        self.assertEqual(result["requested_format"],ext)
+                        self.assertEqual(result["sha256"],sha(raw))
+                        self.assertEqual(result["external_calls"],0)
+                        if ext in caps["plain_text_formats"]:
+                            self.assertEqual(result["parser_format"],"txt")
+                        if ext=="xlsx":
+                            self.assertEqual(result["analysis"]["sheets"][0]["numeric_columns"][0]["sum"],"20")
+                        self.assertTrue(rpc("v7_analyze_file",transfer_ref=ref,format="exe")[0])
+                    finally:
+                        rpc("v7_release_transfer",transfer_ref=ref)
+            send.assert_not_called()
+
+    def test_large_staged_transfer(self):
+        raw=b"synthetic text\n" * 160000
+        with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved","CLOUD_MEDIA_PREVIEW":"disabled"}):
+            self.assertGreater(len(raw),2*1024*1024)
+            self.assertTrue(rpc("v7_upload_start",size=33*1024*1024,sha256=sha(raw),synthetic=True)[0])
+            bad,start=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)
+            self.assertFalse(bad)
+            ref=start["transfer_ref"]
+            try:
+                chunk_size=start["max_chunk_bytes"]
+                for offset in range(0,len(raw),chunk_size):
+                    chunk=raw[offset:offset+chunk_size]
+                    bad,out=rpc("v7_upload_chunk",transfer_ref=ref,offset=offset,
+                                data_base64=base64.b64encode(chunk).decode(),sha256=sha(chunk))
+                    self.assertFalse(bad,out)
+                    self.assertEqual(rpc("v7_resume_transfer",transfer_ref=ref)[1]["offset"],offset+len(chunk))
+                self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
+                self.assertTrue(rpc("v7_analyze_file",transfer_ref=ref,format="txt")[0])
+                self.assertEqual(rpc("v7_file_capabilities")[1]["max_analysis_bytes"],1024*1024)
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
 if __name__=="__main__":
     unittest.main()
