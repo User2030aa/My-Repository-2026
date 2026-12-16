@@ -29,13 +29,16 @@ SLOTS=threading.BoundedSemaphore(1)
 
 def formats():
     if not media_enabled():return KINDS.copy()
-    from cloud_media import MEDIA_FORMATS
-    return {**KINDS,**{k:"Image statistics and first-frame OCR" for k in ("png","jpg","jpeg","webp","gif","bmp","tif","tiff")},**MEDIA_FORMATS,"pdf":"Text and bounded scanned PDF OCR","wav":"Audio metadata and transcription preview"}
+    from cloud_media import MEDIA_FORMATS,speech_enabled
+    media={k:(v if speech_enabled() else ("Video frame and audio metadata preview" if k in ("mp4","mov","webm") else "Audio metadata and signal preview")) for k,v in MEDIA_FORMATS.items()}
+    return {**KINDS,**{k:"Image statistics and first-frame OCR" for k in ("png","jpg","jpeg","webp","gif","bmp","tif","tiff")},**media,"pdf":"Text and bounded scanned PDF OCR","wav":("Audio metadata and transcription preview" if speech_enabled() else "Audio metadata and signal preview")}
 def capabilities():
     return {"synthetic_only":True,"formats":formats(),"max_upload_bytes":upload_limit(),"max_inline_bytes":MAX_INLINE,
             "ttl_seconds":TTL,"cloud_provider_calls":0,"raw_retention":False,
             "media_enabled":media_enabled(),
+            "speech_enabled":media_enabled() and os.getenv("CLOUD_SPEECH_PREVIEW")=="approved",
             "limitations":[("OCR English/Arabic, first image frame and up to two scanned PDF pages; first 10 seconds for audio and video; no full semantic video analysis" if media_enabled() else "No OCR, visual interpretation, audio transcription, or video analysis"),
+              "Speech transcription requires independent CLOUD_SPEECH_PREVIEW approval; when disabled only audio signal preview is available",
               "No password-protected documents, macros, embedded objects, executables, archives, legacy DOC/PPT",
               "Office formulas are not executed; cached values only",
               "Text output capped; no reading external links or Windows paths",
@@ -244,7 +247,9 @@ def bounded_analyze(ext,raw):
     try:
         # Pass bytes via stdin, not argv, logs, paths, or environment. No cloud keys in worker.
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
-        if media_enabled():env.update(CLOUD_MEDIA_PREVIEW="approved",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1")
+        if media_enabled():
+            env.update(CLOUD_MEDIA_PREVIEW="approved",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1")
+            if os.getenv("CLOUD_SPEECH_PREVIEW")=="approved":env["CLOUD_SPEECH_PREVIEW"]="approved"
         command=[sys.executable,"-I",os.path.abspath(__file__),ext]
         if media_enabled():code,out=_media_worker(command,raw,env)
         else:
