@@ -36,3 +36,10 @@ The local standalone runtime intentionally excludes provider dispatch and remain
 synthetic-only. Existing Windows connector software/tunnel registration must be
 updated and verified separately. Never disclose tunnel credentials or upload
 patient, employee, personal or confidential information.
+
+## Connection recovery (Preview 5)
+
+A terminated tunnel child can restart at most three times, after 5, 15 and 45 seconds. The supervisor reuses the verified binary, never repeats provider requests, and stops on shutdown or an exhausted budget. Invalid archive/configuration remains fail-closed. A running child with pending OAuth or MCP readiness is not forcibly restarted. Check the existing non-secret status endpoint:
+https://ask-claude-cloud-preview-2026.onrender.com/cloud-tunnel-status
+
+Render Free can sleep after inactivity. A normal user request to this status page can wake the service; then allow startup time and retry the connector. The supervisor is not an always-on hosting guarantee and it does not resume transfers lost during process restart. Do not generate artificial traffic to evade hosting limits.
