@@ -102,6 +102,27 @@ def approve(ref,csrf,sha):
             if ref in STATE: STATE[ref]["status"]="failed"
         return {"status":"failed","retry":False}
     return {"status":"completed"}
+def parse_review_answer(answer):
+    # Accept strict JSON or a single enclosing Markdown JSON fence only.
+    # Do not search prose for fragments, infer values, or fabricate results.
+    if not isinstance(answer,str): return {}, "invalid"
+    clean=answer.strip()
+    if clean.startswith("```"):
+        match=re.fullmatch(r"```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```",clean,re.IGNORECASE)
+        if not match: return {}, "invalid"
+        clean=match.group(1).strip()
+    def pairs_hook(pairs):
+        out={}
+        for key,value in pairs:
+            if key in out: raise ValueError("Duplicate JSON key")
+            out[key]=value
+        return out
+    try:
+        parsed=json.loads(clean,object_pairs_hook=pairs_hook)
+        if not isinstance(parsed,dict): return {}, "invalid"
+        return parsed,"parsed"
+    except (ValueError,TypeError,RecursionError):
+        return {}, "invalid"
 def confirm(ref,sha):
     with LOCK:
         task=get(ref)
@@ -112,9 +133,8 @@ def confirm(ref,sha):
         if "reference" not in task:
             result["claude_response"]=task["answer"]; return result
         result["metrics"]={}
-        try:
-            model=json.loads(task["answer"])
-        except (ValueError,TypeError): model={}
+        model,parse_status=parse_review_answer(task["answer"])
+        result["claude_parse_status"]=parse_status
         for k,r in task["reference"].items():
             p=task["predictions"][k]
             raw=model.get(k,{}) if isinstance(model,dict) else {}

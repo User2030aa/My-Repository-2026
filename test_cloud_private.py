@@ -34,6 +34,13 @@ class PrivateTests(unittest.TestCase):
    self.assertEqual(p.confirm(ref,task["sha"])["metrics"]["P1_amount"]["net"]["state"],"triple_match")
    with self.assertRaises(ValueError):p.approve(ref,task["csrf"],task["sha"])
    send.assert_called_once()
+ def test_json_review_envelope(self):
+  sample={"P1_amount":{"net":"5.00","absolute":"15.00","unequal":2}}
+  raw=json.dumps(sample)
+  self.assertEqual(p.parse_review_answer(raw),(sample,"parsed"))
+  self.assertEqual(p.parse_review_answer("```json\n"+raw+"\n```"),(sample,"parsed"))
+  for invalid in ("prefix "+raw, '{"x":1,"x":2}', "[]", "```json\n"+raw):
+   self.assertEqual(p.parse_review_answer(invalid),({},"invalid"))
  def test_export(self):
   r=self.task(); self.assertIn("P1_amount,5.00,15.00,2",p.export_report(r["report_ref"])["csv"])
  def test_no_public_private_tools(self):
