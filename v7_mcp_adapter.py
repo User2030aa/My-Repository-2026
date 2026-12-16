@@ -212,6 +212,8 @@ def v7_analyze_file(transfer_ref,format):
             if not caps["media_readiness"]["speech_prerequisites_present"]:
                 raise ValueError("Speech runtime/model unavailable")
             if "audio_ref" in t:
+                if t["audio_format"]!=parser_format:
+                    raise ValueError("Transfer already bound to another audio format")
                 return {"status":"queued_or_completed","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
             queued=cloud_files.queue_audio(parser_format,raw)
             t.update(audio_ref=queued["file_ref"],audio_format=parser_format,expiry=time.monotonic()+TTL)
