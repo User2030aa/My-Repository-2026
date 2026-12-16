@@ -12,6 +12,7 @@ PROMPT = "Explain in Arabic, in two sentences, why cloud hosting can work when a
 LOCK = threading.Lock()
 PENDING = {}
 CSV_PENDING = {}
+FILE_UPLOAD_SLOT = threading.BoundedSemaphore(1)
 LAST_CALL = 0
 PASSWORD = os.getenv("DEMO_PASSWORD", "")
 KEY = os.getenv("ANTHROPIC_API_KEY", "").strip()
@@ -100,11 +101,14 @@ class Handler(BaseHTTPRequestHandler):
             csrf=cloud_files.pending(ref)
             if submit:
                 length=int(self.headers.get("Content-Length","0"))
-                if not 0<length<=cloud_files.MAX_BYTES+8192:raise ValueError()
-                result=cloud_files.upload(ref,csrf,self.headers.get("Content-Type",""),self.rfile.read(length))
+                if not 0<length<=cloud_files.upload_limit()+8192:raise ValueError()
+                if not FILE_UPLOAD_SLOT.acquire(blocking=False):
+                    self.send_page(429,"Upload busy","text/plain");return
+                try:result=cloud_files.upload(ref,csrf,self.headers.get("Content-Type",""),self.rfile.read(length))
+                finally:FILE_UPLOAD_SLOT.release()
                 self.send_page(200,self.page("<h2>تم تحليل الملف الاصطناعي</h2><pre>"+html.escape(json.dumps(result))+"</pre><p>ارجع إلى ChatGPT لاسترجاع النتائج. لم يُرسل الملف إلى Claude.</p>"));return
-            suffixes=",".join("."+x for x in cloud_files.KINDS)
-            body='<h2>تحليل ملف اصطناعي فقط</h2><p>الحد الأقصى 1 MB. ممنوع ملفات المرضى أو معلومات العمل الحقيقية. يعالج Render الملف مؤقتاً، دون إرساله إلى Claude.</p><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'+csrf+'"><input type="file" name="file" accept="'+suffixes+'" required><p><label><input type="checkbox" name="synthetic" value="yes" required> أؤكد أن الملف اصطناعي بالكامل ولا يحتوي على بيانات خاصة.</label></p><button>تحليل الملف</button></form>'
+            suffixes=",".join("."+x for x in cloud_files.formats())
+            body='<h2>تحليل ملف اصطناعي فقط</h2><p>الحد الأقصى '+str(cloud_files.upload_limit()//(1024*1024))+' MiB. ممنوع ملفات المرضى أو معلومات العمل الحقيقية. يعالج Render الملف مؤقتاً، دون إرساله إلى Claude.</p><form method="post" enctype="multipart/form-data"><input type="hidden" name="csrf" value="'+csrf+'"><input type="file" name="file" accept="'+suffixes+'" required><p><label><input type="checkbox" name="synthetic" value="yes" required> أؤكد أن الملف اصطناعي بالكامل ولا يحتوي على بيانات خاصة.</label></p><button>تحليل الملف</button></form>'
             self.send_page(200,self.page(body))
         except (ValueError,UnicodeError,KeyError,TypeError):
             self.send_page(400,"Invalid, expired, or unsupported synthetic file","text/plain")

@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
 from cloud_tools import rpc as demo_rpc, NUMBER
 
-VERSION = "6.0.0-cloud-preview.4"
+VERSION = "6.0.0-cloud-preview.6"
 BASE = "https://ask-claude-cloud-preview-2026.onrender.com"
 LIVE = os.getenv("CLOUD_CLAUDE_LIVE", "") == "approved"
 MODEL = os.getenv("CLAUDE_MODEL", "").strip()
