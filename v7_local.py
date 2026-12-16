@@ -1,6 +1,7 @@
 """Standalone loopback V7 MCP for synthetic staging; never dispatches providers."""
 import argparse
 import csv
+import copy
 import json
 import os
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -9,7 +10,11 @@ import v7_mcp_adapter as v7
 VERSION="7.0.0-local-preview.1"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
-LOCAL_TOOLS=v7.TOOLS
+LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
+for tool in LOCAL_TOOLS:
+    if tool['name']=='v7_upload_start':
+        tool['inputSchema']['properties'].pop('public_data',None)
+        tool['description']='Reserve temporary staging for synthetic data only.'
 LOCAL_CALLS=v7.CALLS
 
 def rpc(message):
@@ -40,10 +45,14 @@ def rpc(message):
         args=params.get("arguments",{})
         if name not in LOCAL_CALLS or not isinstance(args,dict):
             raise ValueError("Unsupported local operation")
+        if name=="v7_upload_start" and (args.get("synthetic") is not True or args.get("public_data",False) is not False):
+            raise ValueError("Standalone runtime accepts synthetic data only")
         if name=="v7_status":
             value={**v7.v7_status(),"version":VERSION,"enabled":True,
                    "transport":"loopback only; separate approved secure tunnel if configured",
-                   "live_provider_enabled":False}
+                   "live_provider_enabled":False,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+        elif name=="v7_file_capabilities":
+            value={**v7.v7_file_capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         else:
             value=LOCAL_CALLS[name](**args)
         bad=False
