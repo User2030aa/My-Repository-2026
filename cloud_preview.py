@@ -114,6 +114,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if not self.authorized():
             return
+        if not cloud_private.LIVE:
+            self.send_page(200, self.page('<p>استدعاء Claude معطل حتى التحقق من الرصيد وإعادة الشحن.</p><p><a href="/csv">تحليل CSV اصطناعي</a> | <a href="/v6-demo">لوحة الإصدار السادس</a></p>'))
+            return
         now = time.monotonic()
         token = secrets.token_urlsafe(32)
         with LOCK:
@@ -191,6 +194,9 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404, "Not found", "text/plain")
             return
         if not self.authorized():
+            return
+        if not cloud_private.LIVE:
+            self.send_page(403, "Live provider disabled", "text/plain")
             return
         try:
             size = int(self.headers.get("Content-Length", "0"))
