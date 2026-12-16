@@ -46,7 +46,10 @@ class LocalTests(unittest.TestCase):
                 self.assertTrue(tool("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=False)["isError"])
                 ref=value("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)["transfer_ref"]
                 for offset,data in [(0,raw[:10]),(10,raw[10:])]:
-                    value("v7_upload_chunk",transfer_ref=ref,offset=offset,data_base64=base64.b64encode(data).decode(),sha256=sha(data))
+                    args=dict(transfer_ref=ref,offset=offset,data_base64=base64.b64encode(data).decode(),sha256=sha(data))
+                    self.assertFalse(value("v7_upload_chunk",**args)["replayed"])
+                    self.assertTrue(value("v7_upload_chunk",**args)["replayed"])
+                self.assertEqual(value("v7_resume_transfer",transfer_ref=ref)["remaining_bytes"],0)
                 self.assertTrue(value("v7_verify_transfer",transfer_ref=ref)["verified"])
                 self.assertEqual(value("v7_csv_reference",transfer_ref=ref)["totals"],{"amount":"300","vat":"45"})
                 network.assert_not_called()
