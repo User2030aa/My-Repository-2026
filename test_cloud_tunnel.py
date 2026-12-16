@@ -1,6 +1,6 @@
 import hashlib,io,os,tempfile,unittest,zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import patch, Mock, call
 import cloud_tunnel as c
 class Tests(unittest.TestCase):
  def test_default_off(self):
@@ -35,4 +35,43 @@ class Tests(unittest.TestCase):
    e=c.child_env("test","test")
    self.assertNotIn("ANTHROPIC_API_KEY",e);self.assertNotIn("OPENAI_ADMIN_KEY",e)
    self.assertEqual(e["MCP_SERVER_URL"],"http://127.0.0.1:18765/mcp")
+ def test_reconnect_budget_and_single_verified_download(self):
+  children=[Mock() for _ in range(4)]
+  for child in children:child.poll.return_value=1
+  with patch.object(c.STOP,"is_set",return_value=False),patch.object(c.STOP,"wait",return_value=False) as wait, \
+       patch.object(c.urllib.request,"urlopen") as fetch,patch.object(c,"unpack_binary",return_value=Path("/tmp/verified-fixture")) as unpack, \
+       patch.object(c.subprocess,"Popen",side_effect=children) as spawn,patch.object(c,"set_status") as status:
+   fetch.return_value.__enter__.return_value.read.return_value=b"test-only"
+   c.worker(("test-tunnel","test-key","https://example.invalid/archive","0"*64))
+   fetch.assert_called_once()
+   unpack.assert_called_once()
+   self.assertEqual(spawn.call_count,4)
+   self.assertEqual(wait.call_args_list,[call(5),call(15),call(45)])
+   self.assertEqual(status.call_args,call("retry_exhausted"))
+   for child in children:
+    child.wait.assert_called_once_with(timeout=5)
+   self.assertIsNone(c.PROC)
+   for args,kwargs in spawn.call_args_list:
+    self.assertNotIn("test-key",args[0])
+    self.assertEqual(kwargs["env"]["CONTROL_PLANE_API_KEY"],"test-key")
+ def test_stop_cancels_backoff(self):
+  with patch.object(c.STOP,"is_set",return_value=False),patch.object(c.STOP,"wait",return_value=True), \
+       patch.object(c,"_run_child") as child,patch.object(c,"set_status") as status:
+   c._supervise(Path("/tmp/fixture"),"test-tunnel","test-key")
+   child.assert_called_once()
+   self.assertEqual(status.call_args,call("stopped"))
+ def test_archive_integrity_failure_never_retries(self):
+  with patch.object(c.urllib.request,"urlopen") as fetch,patch.object(c,"unpack_binary",side_effect=ValueError("bad hash")), \
+       patch.object(c.subprocess,"Popen") as spawn,patch.object(c,"set_status") as status,patch.object(c.STOP,"is_set",return_value=False):
+   c.worker(("test-tunnel","test-key","https://example.invalid/archive","0"*64))
+   fetch.assert_called_once()
+   spawn.assert_not_called()
+   self.assertEqual(status.call_args,call("blocked"))
+ def test_duplicate_start_prevented(self):
+  with patch.object(c,"WORKER",None),patch.object(c.STOP,"is_set",return_value=False), \
+       patch.object(c,"configuration",return_value=("test","test","test","test")),patch.object(c.threading,"Thread") as thread:
+   c.start()
+   c.start()
+   thread.assert_called_once()
+   thread.return_value.start.assert_called_once()
 if __name__=="__main__": unittest.main()
