@@ -6,6 +6,8 @@ from decimal import Decimal
 import hashlib
 import importlib.util
 import sys
+import json
+import subprocess
 import cloud_files
 import os
 import re
@@ -16,9 +18,10 @@ import time
 from pathlib import Path
 from v7_transfer import append_chunk, verify_transfer
 from v7_exchange import manifest
-from v7_file_engine import csv_reference
+from v7_file_engine import csv_reference, STREAM_FORMATS, STREAM_MAX_BYTES, STREAM_MAX_CELLS, STREAM_MAX_LINE
 from v7_verification import reconcile
 
+VERSION = "7.0.0-preview.3"
 CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
 QUOTA = 32 * 1024 * 1024
 MAX_TRANSFERS = 8
@@ -69,7 +72,7 @@ def _get(ref,allow_revoked=False):
 def v7_status():
     with LOCK:
         _prune()
-        return {"version":"7.0.0-preview.2", "enabled":enabled(), "synthetic_only":not public_staging_enabled(),
+        return {"version":VERSION, "enabled":enabled(), "synthetic_only":not public_staging_enabled(),
                 "public_nonconfidential_staging_enabled":public_staging_enabled(),
                 "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
                 "ttl_seconds":TTL,"raw_provider_dispatch":False,
@@ -227,8 +230,26 @@ def v7_file_capabilities():
             "missing_python_dependencies":missing,
             "media_readiness":media_readiness() if caps["media_enabled"] else {"media_enabled":False},
             "max_staged_bytes":QUOTA,"max_analysis_bytes":caps["max_upload_bytes"],
-            "analysis_scope":"bounded previews; not full-document semantic analysis",
+            "streaming_formats":sorted(STREAM_FORMATS | TEXT_ALIASES),
+            "max_streaming_analysis_bytes":min(QUOTA,STREAM_MAX_BYTES),
+            "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":False},
+            "analysis_scope":"bounded previews; large UTF-8 text/table streaming; not full-document semantic analysis",
             "limitations":caps["limitations"],"external_provider_calls":0}
+
+def _stream_worker(source, parser_format):
+    if not cloud_files.SLOTS.acquire(blocking=False):
+        raise ValueError("Analysis worker busy")
+    try:
+        env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
+        command=[sys.executable,"-I",str(Path(__file__).with_name("v7_file_engine.py").resolve()),parser_format]
+        r=subprocess.run(command,stdin=source,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=22,check=False)
+        if r.returncode or len(r.stdout)>64*1024:
+            raise ValueError("Streaming analysis rejected or resource limit")
+        return json.loads(r.stdout)
+    except (OSError,subprocess.TimeoutExpired):
+        raise ValueError("Streaming analysis unavailable or timed out") from None
+    finally:
+        cloud_files.SLOTS.release()
 
 def v7_analyze_file(transfer_ref,format):
     """Run permitted staged bytes through the existing isolated parser."""
@@ -242,14 +263,21 @@ def v7_analyze_file(transfer_ref,format):
         raise ValueError("Unsupported format/dependency")
     with LOCK:
         t=_get(transfer_ref)
-        if not t["verified"] or not 0<t["size"]<=caps["max_analysis_bytes"]:
+        stream_mode=parser_format in STREAM_FORMATS and t["size"]>caps["max_analysis_bytes"]
+        limit=caps["max_streaming_analysis_bytes"] if stream_mode else caps["max_analysis_bytes"]
+        if not t["verified"] or not 0<t["size"]<=limit:
             raise ValueError("Verify file and check parser limit")
         expected=t["sha"]
         scope=t["scope"]
-        raw=t["path"].read_bytes()
-        if hashlib.sha256(raw).hexdigest()!=expected:
-            raise ValueError("Staging integrity failed")
-        if cloud_files.async_format(parser_format):
+        if stream_mode:
+            source=t["path"].open("rb")
+        else:
+            source=None
+        if not stream_mode:
+            raw=t["path"].read_bytes()
+            if hashlib.sha256(raw).hexdigest()!=expected:
+                raise ValueError("Staging integrity failed")
+        if not stream_mode and cloud_files.async_format(parser_format):
             if not caps["media_readiness"]["speech_prerequisites_present"]:
                 raise ValueError("Speech runtime/model unavailable")
             if "audio_ref" in t:
@@ -259,11 +287,19 @@ def v7_analyze_file(transfer_ref,format):
             queued=cloud_files.queue_audio(parser_format,raw,scope=scope)
             t.update(audio_ref=queued["file_ref"],audio_format=parser_format,expiry=time.monotonic()+TTL)
             return {"status":"processing","transfer_ref":transfer_ref,"poll_tool":"v7_audio_result","external_calls":0}
-    result=cloud_files.bounded_analyze(parser_format,raw)
+    if stream_mode:
+        with source:
+            result=_stream_worker(source,parser_format)
+        with LOCK:
+            current=_get(transfer_ref)
+            if current["sha"]!=expected or current["size"]!=result.get("bytes"):
+                raise ValueError("Streaming transfer changed")
+    else:
+        result=cloud_files.bounded_analyze(parser_format,raw)
     if result.get("sha256")!=expected or result.get("external_calls")!=0:
         raise ValueError("Unexpected worker result")
     result.update(requested_format=format,parser_format=parser_format,
-                  data_scope=scope,synthetic_only=scope=="synthetic",analysis_kind="bounded_preview")
+                  data_scope=scope,synthetic_only=scope=="synthetic",analysis_kind="streaming_summary" if stream_mode else "bounded_preview")
     return result
 
 def v7_audio_result(transfer_ref):
