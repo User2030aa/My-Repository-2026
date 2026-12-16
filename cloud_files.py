@@ -266,6 +266,7 @@ def bounded_analyze(ext,raw,async_job=False,reserved=False):
         if media_enabled():
             env.update(CLOUD_MEDIA_PREVIEW="approved",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1")
             if large_enabled():env["CLOUD_LARGE_UPLOAD_PREVIEW"]="approved"
+            if os.getenv("CLOUD_SYSTEM_FFMPEG")=="approved":env["CLOUD_SYSTEM_FFMPEG"]="approved"
             if os.getenv("CLOUD_SPEECH_PREVIEW")=="approved" or async_job:env["CLOUD_SPEECH_PREVIEW"]="approved"
             if async_job:env["CLOUD_ASYNC_SPEECH_PREVIEW"]="approved"
         command=[sys.executable,"-I",os.path.abspath(__file__),ext]
