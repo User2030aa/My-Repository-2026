@@ -4,6 +4,9 @@ import binascii
 import csv
 from decimal import Decimal
 import hashlib
+import importlib.util
+import sys
+import cloud_files
 import os
 import re
 import secrets
@@ -148,6 +151,53 @@ def review_inputs(transfer_ref):
         return {"groups":[{k:str(v) for k,v in g.items()} for g in groups],
                 "reference":reference,"sha256":t["sha"]}
 
+# Treat source and configuration files as literal UTF-8 text, never execute.
+TEXT_ALIASES=frozenset(("log","sql","yaml","yml","ini","cfg","toml","html","css",
+                        "py","js","ts","java","c","cpp","cs","sh","ps1","r"))
+
+def v7_file_capabilities():
+    caps=cloud_files.capabilities()
+    native=dict(caps["formats"])
+    missing={}
+    for module,formats in (("xlrd",("xls",)),("pypdf",("pdf",)),
+                           ("PIL",("png","jpg","jpeg","webp","gif","bmp","tif","tiff"))):
+        if importlib.util.find_spec(module) is None:
+            for ext in formats:
+                missing[ext]=module
+                native.pop(ext,None)
+    return {"synthetic_only":True,"worker_platform_supported":sys.platform.startswith("linux"),
+            "native_formats":native,"plain_text_formats":sorted(TEXT_ALIASES),
+            "missing_python_dependencies":missing,
+            "media_prerequisites_not_probed":caps["media_enabled"],
+            "max_staged_bytes":QUOTA,"max_analysis_bytes":caps["max_upload_bytes"],
+            "analysis_scope":"bounded previews; not full-document semantic analysis",
+            "limitations":caps["limitations"],"external_provider_calls":0}
+
+def v7_analyze_file(transfer_ref,format):
+    """Run staged synthetic bytes through the existing isolated parser."""
+    if not sys.platform.startswith("linux"):
+        raise ValueError("Isolated analysis worker requires Linux")
+    if not isinstance(format,str) or not re.fullmatch(r"[a-z0-9]{1,12}",format):
+        raise ValueError("Invalid format")
+    caps=v7_file_capabilities()
+    parser_format="txt" if format in TEXT_ALIASES else format
+    if parser_format not in caps["native_formats"]:
+        raise ValueError("Unsupported format/dependency")
+    with LOCK:
+        t=_get(transfer_ref)
+        if not t["verified"] or not 0<t["size"]<=caps["max_analysis_bytes"]:
+            raise ValueError("Verify file and check parser limit")
+        expected=t["sha"]
+        raw=t["path"].read_bytes()
+    if hashlib.sha256(raw).hexdigest()!=expected:
+        raise ValueError("Staging integrity failed")
+    result=cloud_files.bounded_analyze(parser_format,raw)
+    if result.get("sha256")!=expected or result.get("external_calls")!=0:
+        raise ValueError("Unexpected worker result")
+    result.update(requested_format=format,parser_format=parser_format,
+                  data_scope="synthetic",analysis_kind="bounded_preview")
+    return result
+
 def v7_release_transfer(transfer_ref):
     with LOCK:
         t=_get(transfer_ref)
@@ -156,14 +206,14 @@ def v7_release_transfer(transfer_ref):
         return {"released":True}
 
 CALLS={f.__name__:f for f in (v7_status,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
-    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_release_transfer)}
+    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_release_transfer)}
 S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
 REF={"transfer_ref":S}
 TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","vat"],"additionalProperties":False}
 def schema(name,description,props):
     return {"name":name,"description":description,"inputSchema":{"type":"object",
         "properties":props,"required":list(props),"additionalProperties":False},
-        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification"},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_analyze_file"},
                        "destructiveHint":name=="v7_release_transfer"}}
 TOOLS=[
     schema("v7_status","Private V7 synthetic staging status.",{}),
@@ -173,5 +223,7 @@ TOOLS=[
     schema("v7_verify_transfer","Verify complete staged file and return exchange metadata only.",REF),
     schema("v7_csv_reference","Compute local totals for synthetic amount,vat CSV.",REF),
     schema("v7_triple_verification","Compare caller-supplied model totals with local CSV totals; no model call.",{**REF,"chatgpt":TOTALS,"claude":TOTALS}),
+    schema("v7_file_capabilities","List configured bounded synthetic file parsers and text aliases.",{}),
+    schema("v7_analyze_file","Analyze verified staged synthetic bytes in a bounded worker; no external provider calls.",{**REF,"format":S}),
     schema("v7_release_transfer","Delete temporary staged data.",REF),
 ]
