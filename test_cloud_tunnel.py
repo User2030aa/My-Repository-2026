@@ -13,6 +13,15 @@ class Tests(unittest.TestCase):
    self.assertTrue(c.official_url(good))
    for bad in (good.replace("github.com","evil.example"),good.replace("0.0.23","0.0.22"),good+"?key=1",good.replace("https:","http:")):
     self.assertFalse(c.official_url(bad))
+ def test_pinned_platform_configuration(self):
+  base={"CLOUD_TUNNEL_ENABLED":"approved","CLOUD_PRIVATE_LOOPBACK":"enabled","CLOUD_CONTROL_PLANE_TUNNEL_ID":"tunnel_"+"a"*32,"CLOUD_CONTROL_PLANE_API_KEY":"test-only"}
+  for machine,(arch,sha) in c.RELEASE_HASHES.items():
+   with patch.object(c.platform,"machine",return_value=machine):
+    cfg=c.configuration(base)
+    self.assertTrue(cfg[2].endswith("linux-"+arch+".zip"))
+    self.assertEqual(cfg[3],sha)
+    with self.assertRaises(ValueError):
+     c.configuration(dict(base,CLOUD_TUNNEL_ARCHIVE_SHA256="0"*64))
  def test_hash_and_path(self):
   stream=io.BytesIO()
   with zipfile.ZipFile(stream,"w") as z:z.writestr("../../tunnel-client",b"test-only")
