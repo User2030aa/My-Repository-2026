@@ -187,8 +187,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def setup(self):
         super().setup(); self.connection.settimeout(15)
+    def do_GET(self):
+        # Loopback only. OAuth discovery uses absent metadata (404), and GET
+        # on stateless Streamable HTTP MCP means no standalone SSE stream (405).
+        if self.path=="/mcp":
+            self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers()
+        else:
+            self.send_error(404)
     def do_POST(self):
-        if self.path!="/mcp" or self.headers.get("Origin"): self.send_error(403);return
+        if self.path!="/mcp": self.send_error(404);return
+        if self.headers.get("Origin"): self.send_error(403);return
+        if self.headers.get_content_type()!="application/json": self.send_error(415);return
         try:
             size=int(self.headers.get("Content-Length","0"))
             if not 0<size<=150000 or self.headers.get_content_type()!="application/json": raise ValueError()
