@@ -4,7 +4,11 @@ This is a separate, no-provider, loopback-only MCP test runtime. It does not rep
 the existing Windows Claude integration and does not open or configure a tunnel.
 No raw user files or credentials are sent externally. Only synthetic fixtures are authorized.
 
-## Windows (from a checked-out copy of this repository)
+## Windows one-click install (from the trusted ZIP or repository)
+
+Extract the package and double-click Install-AskClaude7.cmd. Python 3.12 must already be available. The installer verifies the provided package hashes if present, copies only explicitly listed runtime files to %LOCALAPPDATA%\\AskClaude7\\7.0.0-local-preview.3, verifies copied bytes, runs the synthetic self-test, and starts the loopback MCP. It refuses to overwrite a changed existing installation and does not install a tunnel, configure credentials, request elevation, or modify firewall settings. Use Start-AskClaude7.cmd in the installed folder to start again. If the port is busy, stop only the new process or choose another port via install_v7_local.py --start --port PORT; do not stop the existing legacy integration.
+
+## Windows (manual launch from a checked-out copy of this repository)
 
 1. Install or use an existing Python 3.12 interpreter. No paid service is required.
 2. Run `py -3.12 v7_local.py --self-test`, then `py -3.12 v7_local.py --port 18765`.
