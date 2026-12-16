@@ -8,8 +8,22 @@ from xml.etree import ElementTree as ET
 
 def media_enabled():
     return os.getenv("CLOUD_MEDIA_PREVIEW")=="approved"
-def upload_limit(): return (5 if media_enabled() else 1)*1024*1024
-MAX_BYTES=5*1024*1024 # absolute upper bound; upload_limit applies the feature gate
+def large_enabled():
+    return media_enabled() and os.getenv("CLOUD_LARGE_UPLOAD_PREVIEW")=="approved"
+def async_speech_enabled():
+    return media_enabled() and os.getenv("CLOUD_ASYNC_SPEECH_PREVIEW")=="approved"
+def public_enabled():
+    return media_enabled() and os.getenv("CLOUD_PUBLIC_FILE_PREVIEW")=="approved"
+def data_scope(synthetic,public_data=False):
+    if synthetic is True and public_data is False:return "synthetic"
+    if synthetic is False and public_data is True and public_enabled():return "public_nonconfidential"
+    raise ValueError("Explicit synthetic or approved public non-confidential scope required")
+def scoped(result,scope):
+    result["synthetic_only"]=scope=="synthetic"
+    result["data_scope"]=scope
+    return result
+def upload_limit(): return (10 if large_enabled() else 5 if media_enabled() else 1)*1024*1024
+MAX_BYTES=10*1024*1024 # absolute upper bound; upload_limit applies the feature gate
 MAX_INLINE=96*1024
 MAX_ZIP_BYTES=8*1024*1024
 MAX_TEXT=2500
@@ -30,19 +44,21 @@ SLOTS=threading.BoundedSemaphore(1)
 def formats():
     if not media_enabled():return KINDS.copy()
     from cloud_media import MEDIA_FORMATS,speech_enabled
-    media={k:(v if speech_enabled() else ("Video frame and audio metadata preview" if k in ("mp4","mov","webm") else "Audio metadata and signal preview")) for k,v in MEDIA_FORMATS.items()}
-    return {**KINDS,**{k:"Image statistics and first-frame OCR" for k in ("png","jpg","jpeg","webp","gif","bmp","tif","tiff")},**media,"pdf":"Text and bounded scanned PDF OCR","wav":("Audio metadata and transcription preview" if speech_enabled() else "Audio metadata and signal preview")}
+    media={k:(v if (speech_enabled() or async_speech_enabled()) else ("Video frame and audio metadata preview" if k in ("mp4","mov","webm") else "Audio metadata and signal preview")) for k,v in MEDIA_FORMATS.items()}
+    return {**KINDS,**{k:"Image statistics and first-frame OCR" for k in ("png","jpg","jpeg","webp","gif","bmp","tif","tiff")},**media,"pdf":"Text and bounded scanned PDF OCR","wav":("Audio metadata and transcription preview" if (speech_enabled() or async_speech_enabled()) else "Audio metadata and signal preview")}
 def capabilities():
-    return {"synthetic_only":True,"formats":formats(),"max_upload_bytes":upload_limit(),"max_inline_bytes":MAX_INLINE,
+    return {"synthetic_only":not public_enabled(),"public_nonconfidential_enabled":public_enabled(),"formats":formats(),"max_upload_bytes":upload_limit(),"max_inline_bytes":MAX_INLINE,
             "ttl_seconds":TTL,"cloud_provider_calls":0,"raw_retention":False,
             "media_enabled":media_enabled(),
-            "speech_enabled":media_enabled() and os.getenv("CLOUD_SPEECH_PREVIEW")=="approved",
+            "speech_enabled":media_enabled() and (os.getenv("CLOUD_SPEECH_PREVIEW")=="approved" or async_speech_enabled()),
+            "async_speech_enabled":async_speech_enabled(),"async_audio_max_seconds":30 if async_speech_enabled() else None,
+            "speech_job_wall_seconds":180 if async_speech_enabled() else None,
             "limitations":[("OCR English/Arabic, first image frame and up to two scanned PDF pages; first 10 seconds for audio and video; no full semantic video analysis" if media_enabled() else "No OCR, visual interpretation, audio transcription, or video analysis"),
-              "Speech transcription requires independent CLOUD_SPEECH_PREVIEW approval; when disabled only audio signal preview is available",
+              "Async speech (if independently approved): one worker, up to 30 seconds decoded audio, longer files explicitly truncated; poll file_analysis_result. No unlimited transcription.",
               "No password-protected documents, macros, embedded objects, executables, archives, legacy DOC/PPT",
               "Office formulas are not executed; cached values only",
               "Text output capped; no reading external links or Windows paths",
-              "Do not upload patient, employee, business confidential, or other real private data"]}
+              "Do not upload patient or employee records, confidential business data, or any personal data; public files require explicit attestation and are never sent to Claude"]}
 
 def clean_text(s):
     return str(s)[:MAX_TEXT]
@@ -221,7 +237,7 @@ def _rss_tree_kib(pid):
         return rss+sum(_rss_tree_kib(c) for c in children)
     except FileNotFoundError:return 0
 
-def _media_worker(command,raw,env):
+def _media_worker(command,raw,env,timeout=28):
     proc=subprocess.Popen(command,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,start_new_session=True)
     done=threading.Event()
     def monitor():
@@ -232,7 +248,7 @@ def _media_worker(command,raw,env):
             except (OSError,ValueError):return
     thread=threading.Thread(target=monitor,daemon=True);thread.start()
     try:
-        out,_=proc.communicate(raw,timeout=28)
+        out,_=proc.communicate(raw,timeout=timeout)
         return proc.returncode,out
     except subprocess.TimeoutExpired:
         try:os.killpg(proc.pid,signal.SIGKILL)
@@ -241,17 +257,19 @@ def _media_worker(command,raw,env):
         raise
     finally:done.set();thread.join(timeout=.2)
 
-def bounded_analyze(ext,raw):
+def bounded_analyze(ext,raw,async_job=False,reserved=False):
     if ext not in formats() or not 0<len(raw)<=upload_limit():raise ValueError("size or type")
-    if not SLOTS.acquire(blocking=False):raise ValueError("busy")
+    if not reserved and not SLOTS.acquire(blocking=False):raise ValueError("busy")
     try:
         # Pass bytes via stdin, not argv, logs, paths, or environment. No cloud keys in worker.
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}
         if media_enabled():
             env.update(CLOUD_MEDIA_PREVIEW="approved",OPENBLAS_NUM_THREADS="1",OMP_NUM_THREADS="1",MKL_NUM_THREADS="1")
-            if os.getenv("CLOUD_SPEECH_PREVIEW")=="approved":env["CLOUD_SPEECH_PREVIEW"]="approved"
+            if large_enabled():env["CLOUD_LARGE_UPLOAD_PREVIEW"]="approved"
+            if os.getenv("CLOUD_SPEECH_PREVIEW")=="approved" or async_job:env["CLOUD_SPEECH_PREVIEW"]="approved"
+            if async_job:env["CLOUD_ASYNC_SPEECH_PREVIEW"]="approved"
         command=[sys.executable,"-I",os.path.abspath(__file__),ext]
-        if media_enabled():code,out=_media_worker(command,raw,env)
+        if media_enabled():code,out=_media_worker(command,raw,env,timeout=180 if async_job else 28)
         else:
             r=subprocess.run(command,input=raw,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=12,check=False)
             code,out=r.returncode,r.stdout
@@ -260,42 +278,84 @@ def bounded_analyze(ext,raw):
     except (subprocess.TimeoutExpired,OSError,ValueError):raise ValueError("File rejected or exceeds supported limits") from None
     finally:SLOTS.release()
 
+def async_format(ext):
+    if not async_speech_enabled():return False
+    import cloud_media
+    return ext in cloud_media.AUDIO_FORMATS
+
+def queue_audio(ext,raw,ref=None,scope="synthetic"):
+    if not async_format(ext) or not 0<len(raw)<=upload_limit():raise ValueError("unsupported")
+    if not SLOTS.acquire(blocking=False):raise ValueError("busy")
+    try:
+        with LOCK:
+            prune()
+            if ref is None:
+                if len(STATE)>=32:raise ValueError("too many requests")
+                ref=secrets.token_urlsafe(24)
+            elif ref not in STATE or STATE[ref]["status"]!="processing":raise ValueError("expired")
+            STATE[ref]={"status":"processing","scope":scope,"expires":time.monotonic()+TTL}
+        def run():
+            try:
+                answer=scoped(bounded_analyze(ext,raw,async_job=True,reserved=True),scope)
+                state={"status":"completed","result":answer}
+            except Exception:
+                state={"status":"failed","reason":"resource or format limit; no automatic retry"}
+            with LOCK:
+                if ref in STATE and STATE[ref]["expires"]>time.monotonic():
+                    STATE[ref]={**state,"expires":time.monotonic()+TTL}
+        threading.Thread(target=run,daemon=True).start()
+    except Exception:
+        SLOTS.release()
+        with LOCK:
+            if ref is not None:STATE.pop(ref,None)
+        raise
+    return {"file_ref":ref,"status":"processing","format":ext,"poll_tool":"file_analysis_result","external_calls":0,"max_audio_seconds":30}
 def prune():
     now=time.monotonic()
     for ref in list(STATE):
         if STATE[ref]["expires"]<=now: STATE.pop(ref)
 
-def start_upload(synthetic):
-    if synthetic is not True:raise ValueError("synthetic confirmation required")
+def start_upload(synthetic,public_data=False):
+    scope=data_scope(synthetic,public_data)
     with LOCK:
         prune()
         if len(STATE)>=32:raise ValueError("Too many requests")
         ref=secrets.token_urlsafe(24)
-        STATE[ref]={"status":"pending","csrf":secrets.token_urlsafe(24),"expires":time.monotonic()+TTL}
-        return {"file_ref":ref,"upload_url":"https://ask-claude-cloud-preview-2026.onrender.com/file-upload/"+ref,"expires_in":TTL,"synthetic_only":True}
+        STATE[ref]={"status":"pending","scope":scope,"csrf":secrets.token_urlsafe(24),"expires":time.monotonic()+TTL}
+        return {"file_ref":ref,"upload_url":"https://ask-claude-cloud-preview-2026.onrender.com/file-upload/"+ref,"expires_in":TTL,"synthetic_only":scope=="synthetic","data_scope":scope}
 def pending(ref):
     with LOCK:
         prune(); t=STATE.get(ref)
         if not t or t["status"]!="pending":raise ValueError("Invalid or expired upload")
         return t["csrf"]
 
+def upload_scope(ref):
+    with LOCK:
+        pending(ref)
+        scope=STATE[ref].get("scope","synthetic")
+        if scope=="public_nonconfidential" and not public_enabled():raise ValueError("scope disabled")
+        return scope
 def upload(ref,csrf,content_type,body):
+    scope=upload_scope(ref)
+    attestation="synthetic" if scope=="synthetic" else "public_data"
     if len(body)>upload_limit()+8192 or len(content_type)>200 or "\r" in content_type or "\n" in content_type:raise ValueError("body")
     msg=BytesParser(policy=default).parsebytes(b"Content-Type: "+content_type.encode("ascii")+b"\r\nMIME-Version: 1.0\r\n\r\n"+body)
     if not msg.is_multipart() or msg.get_content_type()!="multipart/form-data":raise ValueError("multipart")
     fields={}; ext=None
     for part in msg.iter_parts():
         name=part.get_param("name",header="content-disposition")
-        if part.is_multipart() or name not in ("csrf","file","synthetic") or name in fields:raise ValueError("field")
+        if part.is_multipart() or name not in ("csrf","file",attestation) or name in fields:raise ValueError("field")
         fields[name]=part.get_payload(decode=True)
         if name=="file":
             filename=part.get_filename() or ""
             ext=filename.rsplit(".",1)[-1].lower() if "." in filename else ""
-    if set(fields)!={"csrf","file","synthetic"} or fields["synthetic"]!=b"yes" or fields["csrf"].decode("ascii")!=csrf:raise ValueError("consent")
+    if set(fields)!={"csrf","file",attestation} or fields[attestation]!=b"yes" or fields["csrf"].decode("ascii")!=csrf:raise ValueError("consent")
     with LOCK:
         if not secrets.compare_digest(pending(ref),csrf):raise ValueError("token")
         STATE[ref]["status"]="processing"
-    try: result=bounded_analyze(ext,fields["file"])
+    try:
+        if async_format(ext):return queue_audio(ext,fields["file"],ref,scope)
+        result=scoped(bounded_analyze(ext,fields["file"]),scope)
     except ValueError:
         with LOCK:STATE.pop(ref,None)
         raise
@@ -309,18 +369,21 @@ def result(ref):
         prune()
         if ref not in STATE:raise ValueError("Unknown/expired")
         t=STATE[ref]
-        return {"file_ref":ref,"status":t["status"],**({"result":t["result"]} if "result" in t else {})}
+        return {"file_ref":ref,"status":t["status"],**({"result":t["result"]} if "result" in t else {}),**({"reason":t["reason"]} if "reason" in t else {})}
 
-def inline(ext,data_base64,synthetic):
-    if synthetic is not True or len(data_base64)>MAX_INLINE*4//3+8:raise ValueError("synthetic or inline size")
+def inline(ext,data_base64,synthetic,public_data=False):
+    scope=data_scope(synthetic,public_data)
+    if len(data_base64)>MAX_INLINE*4//3+8:raise ValueError("inline size")
     data=base64.b64decode(data_base64,validate=True)
     if len(data)>MAX_INLINE:raise ValueError("inline size")
-    return bounded_analyze(ext.lower(),data)
+    if async_format(ext.lower()):return queue_audio(ext.lower(),data,scope=scope)
+    return scoped(bounded_analyze(ext.lower(),data),scope)
 
 def safe_metrics(ref):
     r=result(ref)
     if r["status"]!="completed":raise ValueError("Not completed")
     v=r["result"]; a=v["analysis"]
+    if v.get("synthetic_only") is not True:raise ValueError("Public files cannot be previewed to Claude")
     # Whitelist aggregate metrics only. Never send file bytes, names, excerpts, hashes, keys or row values.
     allowed=("characters","lines","words","rows","columns","sheet_count","paragraphs","slides","pages","elements","nodes","depth","width","height","frames","channels","rate_hz","duration_seconds","tables","materialized_rows","materialized_cells")
     return {"format":v["format"],"bytes":v["bytes"],"metrics":{k:a[k] for k in allowed if type(a.get(k)) in (int,float)}}
