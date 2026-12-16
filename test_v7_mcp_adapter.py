@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 import cloud_private as app
 
@@ -15,6 +16,37 @@ def rpc(name, **arguments):
     return result["isError"],json.loads(result["content"][0]["text"])
 
 class V7MCPTests(unittest.TestCase):
+    def test_idempotent_retry_and_disk_consistency(self):
+        raw=b"amount,vat\n100,15\n"
+        first,second=raw[:11],raw[11:]
+        with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved"}):
+            ref=rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=True)[1]["transfer_ref"]
+            def put(offset,data):
+                return rpc("v7_upload_chunk",transfer_ref=ref,offset=offset,
+                           data_base64=base64.b64encode(data).decode(),sha256=sha(data))
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    responses=list(pool.map(lambda _:put(0,first), range(2)))
+                self.assertTrue(all(not bad for bad,_ in responses))
+                self.assertEqual(sorted(out["replayed"] for _,out in responses),[False,True])
+                self.assertTrue(all(out["offset"]==len(first) for _,out in responses))
+                self.assertTrue(put(0,b"x"+first[1:])[0])
+                self.assertTrue(put(len(first)-1,first[-1:]+second)[0])
+                self.assertTrue(put(len(first)+1,second)[0])
+                self.assertFalse(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
+                self.assertEqual(rpc("v7_resume_transfer",transfer_ref=ref)[1]["remaining_bytes"],len(second))
+                self.assertFalse(put(len(first),second)[0])
+                self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[1]["verified"])
+                self.assertTrue(put(0,first)[1]["replayed"])
+                self.assertTrue(rpc("v7_resume_transfer",transfer_ref=ref)[1]["complete"])
+                with app.v7.LOCK:
+                    with app.v7.STATE[ref]["path"].open("ab") as f:
+                        f.write(b"x")
+                self.assertTrue(rpc("v7_resume_transfer",transfer_ref=ref)[0])
+                self.assertTrue(rpc("v7_verify_transfer",transfer_ref=ref)[0])
+            finally:
+                rpc("v7_release_transfer",transfer_ref=ref)
+
     def test_disabled(self):
         with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":""}):
             names=[x["name"] for x in app.rpc({"method":"tools/list","id":1})["result"]["tools"]]
