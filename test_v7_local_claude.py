@@ -29,8 +29,12 @@ class LocalClaudeTests(unittest.TestCase):
         threading.Thread(target=self.mcp.serve_forever, daemon=True).start()
         self.approval = None
         self.sent = []
+        self.refs = []
 
     def tearDown(self):
+        # Free the shared staging quota; other test modules expect it empty.
+        for ref in self.refs:
+            self.call("v7_release_transfer", transfer_ref=ref)
         self.mcp.shutdown(); self.mcp.server_close()
         if self.approval:
             self.approval.shutdown(); self.approval.server_close()
@@ -52,6 +56,7 @@ class LocalClaudeTests(unittest.TestCase):
         sha = hashlib.sha256(raw).hexdigest()
         _, v = self.call("v7_upload_start", size=len(raw), sha256=sha, synthetic=True)
         ref = v["transfer_ref"]
+        self.refs.append(ref)
         self.call("v7_upload_chunk", transfer_ref=ref, offset=0, data_base64=base64.b64encode(raw).decode(), sha256=sha)
         self.assertTrue(self.call("v7_verify_transfer", transfer_ref=ref)[1]["verified"])
         return ref
