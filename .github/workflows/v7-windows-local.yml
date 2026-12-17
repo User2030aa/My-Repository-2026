@@ -32,6 +32,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Synthetic local MCP and file worker tests
-        run: python -m unittest -v test_v7_local test_v7_file_engine test_v7_transfer test_v7_installer
+        run: python -m unittest -v test_v7_local test_v7_local_claude test_v7_file_engine test_v7_transfer test_v7_installer
       - name: Local runtime self-test
         run: python v7_local.py --self-test
