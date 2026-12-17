@@ -6,7 +6,7 @@ No raw user files or credentials are sent externally. Only synthetic fixtures ar
 
 ## Windows one-click install (from the trusted ZIP or repository)
 
-Extract the package and double-click Install-AskClaude7.cmd. Python 3.12 must already be available. The installer verifies the provided package hashes if present, copies only explicitly listed runtime files to %LOCALAPPDATA%\\AskClaude7\\7.0.0-local-preview.4, verifies copied bytes, runs the synthetic self-test, and starts the loopback MCP. It refuses to overwrite a changed existing installation and does not install a tunnel, configure credentials, request elevation, or modify firewall settings. Use Start-AskClaude7.cmd in the installed folder to start again. If the port is busy, stop only the new process or choose another port via install_v7_local.py --start --port PORT; do not stop the existing legacy integration.
+Extract the package and double-click Install-AskClaude7.cmd. Python 3.12 must already be available. The installer verifies the provided package hashes if present, copies only explicitly listed runtime files to %LOCALAPPDATA%\\AskClaude7\\7.0.0-local-preview.5, verifies copied bytes, runs the synthetic self-test, and starts the loopback MCP. It refuses to overwrite a changed existing installation and does not install a tunnel, configure credentials, request elevation, or modify firewall settings. Use Start-AskClaude7.cmd in the installed folder to start again. If the port is busy, stop only the new process or choose another port via install_v7_local.py --start --port PORT; do not stop the existing legacy integration.
 
 ## Windows (manual launch from a checked-out copy of this repository)
 
@@ -33,24 +33,38 @@ Windows-native local preview.3 supports verified synthetic UTF-8 text, Markdown,
 The live Claude aggregate review and explicit approval flow remain on the separate
 private Render service. By default this local MCP has no provider dispatch tool.
 
-## Local Claude review (preview.4, off by default)
+## Local Claude reviews (preview.5, off by default)
 
-Start with `python v7_local.py --port 18765 --local-claude` to add two tools:
+Start with `python v7_local.py --port 18765 --local-claude` to add four tools:
 
-- `v7_local_claude_prepare(transfer_ref)` stages one review of a verified synthetic
-  `amount,vat` CSV of up to 16 KiB. It sends nothing and returns `approval_url`.
-- `v7_local_claude_result(review_ref, preview_sha256, chatgpt)` returns `pending`,
-  `running`, `error`, or the ChatGPT, Claude and Python totals compared.
+- `v7_local_claude_prepare(transfer_ref, columns)` stages a totals review of a verified
+  synthetic CSV. `columns` lists 1 to 12 numeric columns and defaults to `amount`, `vat`.
+- `v7_local_claude_ask(transfer_ref, question)` stages one question about a verified
+  synthetic UTF-8 text file, such as a CSV, TSV, Markdown or plain text file.
+- `v7_local_claude_result(review_ref, preview_sha256, chatgpt)` returns the status, then
+  Claude's answer, or for totals the ChatGPT, Claude and Python totals compared.
+- `v7_local_claude_list()` lists open and recent reviews without their content.
 
-The approval page listens on `127.0.0.1:18767`, a separate port the secure tunnel does
-not forward. Only the owner, on this computer, can open it. It shows the exact text and
-its SHA-256; one press sends that text once. Requests expire after 10 minutes.
+Files may be 16 KiB at most. Prepare and ask send nothing. They return `approval_url`.
+
+The approval pages listen on `127.0.0.1:18767`, a separate port the secure tunnel does
+not forward. Only the owner, on this computer, can open them. Each page shows the exact
+text and its SHA-256, with Approve and Reject buttons. One approval sends that text once.
+`http://127.0.0.1:18767/` lists all reviews. Requests expire after 10 minutes, at most 4
+are open at once, and Claude Code runs one review at a time.
+
+Options:
+
+- `--open-approval` opens each new approval page in the default browser.
+- `--audit-log FILE` appends one JSON line per event: prepared, approved, rejected,
+  done, error or expired, with the time, a review prefix and the SHA-256. It never
+  records file content, questions or answers.
 
 Approval runs the per-user Claude Code CLI (`%USERPROFILE%\.local\bin\claude.exe`) with
 `-p --safe-mode --tools "" --strict-mcp-config --no-session-persistence`, in an empty
 temporary folder, with API, tunnel and cloud variables removed from its environment.
 It requires a Claude.ai sign-in (`claude auth login`) and uses that subscription, not an
-API key. Claude's reply counts only as a `{"amount": "...", "vat": "..."}` object.
+API key. A totals reply counts only as one JSON object with exactly the requested columns.
 
 ## Local verification
 
