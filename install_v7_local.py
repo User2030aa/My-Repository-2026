@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "7.0.0-local-preview.4"
+VERSION = "7.0.0-local-preview.5"
 FILES = (
     "v7_local.py", "v7_local_claude.py", "v7_mcp_adapter.py", "v7_file_engine.py", "v7_transfer.py",
     "v7_verification.py", "v7_exchange.py", "cloud_files.py", "cloud_media.py",
