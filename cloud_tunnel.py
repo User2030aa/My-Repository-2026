@@ -35,6 +35,9 @@ STOP = threading.Event()
 WORKER = None
 # Fixed, bounded restart budget. Never retry provider requests or refresh credentials.
 RECONNECT_DELAYS = (5,15,45)
+# A process can remain alive with a broken tunnel. Bounded readiness recovery.
+STARTUP_GRACE = 120
+MAX_UNHEALTHY_AFTER_READY = 6
 
 def official_url(url):
     u = urlsplit(url)
@@ -118,6 +121,7 @@ def _run_child(binary,tunnel_id,key):
     with LOCK:PROC=proc
     try:
         set_status("starting")
+        started=time.monotonic();ever_ready=False;unhealthy=0
         while not STOP.is_set() and proc.poll() is None and not STOP.wait(5):
             if proc.poll() is not None:break
             try:
@@ -138,6 +142,13 @@ def _run_child(binary,tunnel_id,key):
             else:
                 category="readiness_pending"
             set_status("ready" if ready else category)
+            if ready:
+                ever_ready=True;unhealthy=0
+            else:
+                unhealthy+=1
+                if ((ever_ready and unhealthy>=MAX_UNHEALTHY_AFTER_READY) or
+                    (not ever_ready and time.monotonic()-started>=STARTUP_GRACE)):
+                    set_status("unhealthy_restart_pending");break
     finally:
         try:_terminate(proc)
         finally:
@@ -188,3 +199,4 @@ def stop():
     if proc is not None and proc.poll() is None:
         try:proc.terminate()
         except ProcessLookupError:pass
+

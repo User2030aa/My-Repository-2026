@@ -4,6 +4,8 @@ Synthetic numeric data only; private review requires browser approval; provider 
 import csv, io, json, os, re, secrets, hashlib, threading, time, urllib.request
 import cloud_files
 import v7_mcp_adapter as v7
+import v8_core as v8
+import urllib.error
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
@@ -144,7 +146,7 @@ def approve(ref,csrf,sha):
         task=get(ref)
         if task["status"]!="pending" or not secrets.compare_digest(task["csrf"],csrf) or not secrets.compare_digest(task["sha"],sha): raise ValueError("Invalid or used approval")
         if not (LIVE and MODEL and KEY): return {"status":"blocked","reason":"Existing credit and no-auto-reload must be verified; live provider not enabled."}
-        task["status"]="sending"; prompt=task["prompt"]
+        task["status"]="sending"; task["provider_attempted"]=True; prompt=task["prompt"]
     # No retries. Never send raw files. Browser action is the only dispatch path.
     try:
         req=urllib.request.Request("https://api.anthropic.com/v1/messages",data=json.dumps(provider_payload(MODEL,prompt)).encode(),headers={"x-api-key":KEY,"anthropic-version":"2023-06-01","content-type":"application/json"},method="POST")
@@ -154,14 +156,27 @@ def approve(ref,csrf,sha):
         if not result:
             print("cloud_private provider_response_failure="+reason,flush=True)
             with LOCK:
-                task=get(ref); task.update(status="failed",error=reason)
+                task=get(ref); task.update(status="failed",error=reason,error_code="PROVIDER_NO_TEXT",provider_attempted=True)
             return {"status":"failed","reason":reason,"retry":False}
         with LOCK:
             task=get(ref); task.update(status="partial" if data.get("stop_reason")=="max_tokens" else "completed",answer=result,stop_reason=data.get("stop_reason"))
-    except Exception:
+    except Exception as exc:
+        # Never echo provider body, headers, request URL or credentials.
+        code="PROVIDER_FAILURE"; retry_after=None
+        if isinstance(exc,urllib.error.HTTPError):
+            code={429:"PROVIDER_RATE_LIMIT",401:"PROVIDER_AUTH_REQUIRED",403:"PROVIDER_ACCESS_DENIED",
+                  400:"PROVIDER_REQUEST_REJECTED",402:"PROVIDER_QUOTA",529:"PROVIDER_OVERLOADED"}.get(exc.code,
+                  "PROVIDER_UNAVAILABLE" if 500<=exc.code<600 else "PROVIDER_HTTP_ERROR")
+            h=exc.headers.get("Retry-After","") if exc.headers else ""
+            if re.fullmatch(r"[0-9]{1,5}",h):retry_after=min(int(h),86400)
+            exc.close()
+        elif isinstance(exc,(TimeoutError,urllib.error.URLError)):code="PROVIDER_NETWORK_OR_TIMEOUT"
+        elif isinstance(exc,(ValueError,TypeError)):code="PROVIDER_RESPONSE_INVALID"
         with LOCK:
-            if ref in STATE: STATE[ref]["status"]="failed"
-        return {"status":"failed","retry":False}
+            if ref in STATE:
+                STATE[ref].update(status="failed",error="Provider request did not return a verified response.",
+                                  error_code=code,provider_attempted=True,retry_after_seconds=retry_after)
+        return {"status":"failed","retry":False,"error_code":code,"external_sent":None}
     return {"status":"partial" if data.get("stop_reason")=="max_tokens" else "completed"}
 def parse_review_answer(answer):
     # Accept strict JSON or a single enclosing Markdown JSON fence only.
@@ -189,11 +204,15 @@ def confirm(ref,sha):
         task=get(ref)
         if not secrets.compare_digest(task.get("sha",""),sha): raise ValueError("Preview mismatch")
         status=task["status"]
-        result={"report_ref":ref,"status":status,"external_sent":status in ("completed","partial","failed","sending")}
+        result={"report_ref":ref,"status":status,
+                "external_sent":True if status in ("completed","partial") else None if status in ("failed","sending") else False,
+                "provider_attempted":task.get("provider_attempted",False)}
         if status=="partial":
             result["claude_response"]=task["answer"]; result["reason"]="max_tokens"; return result
         if status!="completed":
             if task.get("error"): result["reason"]=task["error"]
+            for k in ("error_code","retry_after_seconds"):
+                if task.get(k) is not None:result[k]=task[k]
             return result
         if "reference" not in task:
             result["claude_response"]=task["answer"]; return result
@@ -229,7 +248,7 @@ def export_report(ref):
             result.update(formats=["JSON","CSV","HTML","XLSX","DOCX","PDF"],download_page=BASE+"/private-report/"+ref,download_expires_in=max(0,int(task["expiry"]-time.monotonic())))
         return result
 def bridge_status():
-    return {"version":(v7.VERSION if v7.enabled() else VERSION),"v7_exchange_enabled":v7.enabled(),"v7_tool_count":len(v7.TOOLS)+len(V7_REVIEW_TOOLS) if v7.enabled() else 0,"v7_scope":("synthetic_and_public_nonconfidential_staging" if v7.public_staging_enabled() else "synthetic_staging_only") if v7.enabled() else "disabled","v7_self_test":v7.v7_self_test() if v7.enabled() else None,"transport":"secure tunnel required","data":("synthetic comparisons; public non-confidential file analysis only" if cloud_files.public_enabled() else "synthetic only"),"live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
+    return {"version":(v7.VERSION if v7.enabled() else VERSION),"v7_exchange_enabled":v7.enabled(),"v7_tool_count":len(v7.TOOLS)+len(V7_REVIEW_TOOLS) if v7.enabled() else 0,"v8_contract":v8.CONTRACT if v7.enabled() else None,"v8_tool_count":len(V8_TOOLS) if v7.enabled() else 0,"runtime_instance":v8.BOOT,"v7_scope":("synthetic_and_public_nonconfidential_staging" if v7.public_staging_enabled() else "synthetic_staging_only") if v7.enabled() else "disabled","v7_self_test":v7.v7_self_test() if v7.enabled() else None,"transport":"secure tunnel required","data":("synthetic comparisons; public non-confidential file analysis only" if cloud_files.public_enabled() else "synthetic only"),"live_enabled":bool(LIVE and MODEL and KEY),"requires_browser_approval":True,"windows_required":False,"parity_preview":parity_enabled()}
 def next_inputs(report_ref,batch):
     with LOCK:
         task=get(report_ref)
@@ -346,12 +365,31 @@ V7_REVIEW_TOOLS=[
     v7.schema("v7_confirm_review","Retrieve approved review and compare with Python; no send.",CHECK)
 ]
 V7_REVIEW_TOOLS[1]["annotations"]["readOnlyHint"]=True
+def _prepare_v8(prompt,source):
+    if not (LIVE and MODEL and KEY):raise ValueError("Cloud provider disabled; owner credit approval required")
+    return ask_claude(prompt,True)
+def _result_v8(ref,sha):
+    result=confirm(ref,sha)
+    if result["status"]=="completed":
+        parsed,state=parse_review_answer(result.get("claude_response"))
+        if state=="parsed":result["claude"]=parsed
+    elif result["status"]=="partial":
+        result.update(status="unverified",error_code="PROVIDER_PARTIAL")
+    return result
+V8_MANAGER=v8.ReviewManager("cloud",_prepare_v8,_result_v8,v7.review_inputs,v7.review_totals,v7.reconcile,v7.stage_synthetic_bytes,v7.v7_resume_transfer)
+def v8_status():
+    return v8.contract("cloud",bool(LIVE and MODEL and KEY),v7.v7_status(),v7.v7_file_capabilities())
+V8_TOOLS=v8.review_tools(v7.schema,v7.REF,v7.TOTALS,v7.S,v7.I)
+V8_CALLS={"v8_status":v8_status,"v8_diagnostics":v8.diagnostics,"v8_prepare_review":V8_MANAGER.prepare,
+          "v8_review_result":V8_MANAGER.result,"v8_download_chunk":v7.v7_download_chunk}
 def rpc(message):
-    if not isinstance(message,dict): return demo_rpc(message)
+    if not isinstance(message,dict) or message.get("jsonrpc")!="2.0": return demo_rpc(message)
+    if "id" not in message:return None
     method=message.get("method"); ident=message.get("id"); p=message.get("params",{})
+    if not isinstance(p,dict):return demo_rpc(message)
     if method=="tools/list":
         import copy
-        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS+V7_REVIEW_TOOLS if v7.enabled() else []))
+        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS+V7_REVIEW_TOOLS+V8_TOOLS if v7.enabled() else []))
         if parity_enabled():
             for t in available:
                 if t["name"] in ("blind_inputs","preview_files"):
@@ -369,21 +407,22 @@ def rpc(message):
         return {"jsonrpc":"2.0","id":ident,"result":{"tools":available}}
     if method=="initialize":
         r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":v7.VERSION if v7.enabled() else VERSION};return r
-    if method!="tools/call" or not isinstance(p,dict) or p.get("name") in HANDLERS: return demo_rpc(message)
-    try:
+    if method!="tools/call" or (isinstance(p.get("name"),str) and p.get("name") in HANDLERS): return demo_rpc(message)
+    def invoke():
         name=p["name"]
-        if v7.enabled() and name in V7_REVIEW_CALLS:
+        if v7.enabled() and name in V8_CALLS:
+            f=V8_CALLS[name]
+        elif v7.enabled() and name in V7_REVIEW_CALLS:
             f=V7_REVIEW_CALLS[name]
         elif v7.enabled() and name in v7.CALLS:
             f=v7.CALLS[name]
         else:
             f=FILE_CALLS[name] if file_enabled() and name in FILE_CALLS else CALLS[name]
         args=p.get("arguments",{})
-        if not isinstance(args,dict): raise ValueError()
-        value=f(**args); bad=False
-    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError,OSError) as exc:
-        value=v7.safe_tool_error(exc);bad=True
-    return {"jsonrpc":"2.0","id":ident,"result":{"content":[{"type":"text","text":json.dumps(value)}],"isError":bad}}
+        if not isinstance(args,dict):raise ValueError("Invalid arguments")
+        return f(**args)
+    return {"jsonrpc":"2.0","id":ident,"result":v8.tool_result(invoke,{},v7.safe_tool_error)}
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def setup(self):
@@ -398,16 +437,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path!="/mcp": self.send_error(404);return
         if self.headers.get("Origin"): self.send_error(403);return
-        if self.headers.get_content_type()!="application/json": self.send_error(415);return
+        if self.headers.get_content_type()!="application/json" or self.headers.get("Transfer-Encoding"): self.send_error(415);return
         try:
             size=int(self.headers.get("Content-Length","0"))
             if not 0<size<=150000 or self.headers.get_content_type()!="application/json": raise ValueError()
-            result=rpc(json.loads(self.rfile.read(size)))
+            raw=self.rfile.read(size)
+            if len(raw)!=size:raise ValueError()
+            result=rpc(json.loads(raw))
             body=json.dumps(result).encode() if result is not None else b""
             self.send_response(200 if result is not None else 202);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
         except (ValueError,RecursionError):self.send_error(400)
 def start(port=18765):
-    server=ThreadingHTTPServer(("127.0.0.1",port),Handler)
+    server=v8.ExclusiveLoopbackServer(("127.0.0.1",port),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     return server
 

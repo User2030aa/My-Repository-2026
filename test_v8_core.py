@@ -1,0 +1,164 @@
+"""V8 parity/chaos release gates. Synthetic data and simulated provider only."""
+import base64
+import hashlib
+import io
+import json
+import threading
+import time
+import unittest
+import urllib.error
+from unittest.mock import patch
+from http.client import HTTPConnection
+import v8_core as core
+import v7_mcp_adapter as v7
+import v7_local as local
+import v7_local_claude as lc
+import cloud_private as cloud
+
+RAW=b"amount,vat\n100,15\n200,30\n300,45\n400,60\n"
+TOTALS={"amount":"1000","vat":"150"}
+
+def rpc(app,name,**args):
+    r=app.rpc({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
+    assert r["id"]==1
+    result=r["result"]
+    return result["isError"],json.loads(result["content"][0]["text"])
+
+class V8Tests(unittest.TestCase):
+    def setUp(self):
+        self.patch=patch.dict("os.environ",{"CLOUD_V7_EXCHANGE":"approved","CLOUD_MEDIA_PREVIEW":"disabled"})
+        self.patch.start();self.addCleanup(self.patch.stop)
+        self.ref=v7.stage_synthetic_bytes(RAW)["transfer_ref"]
+        self.refs=[self.ref]
+        local.V8_MANAGER.jobs.clear();cloud.V8_MANAGER.jobs.clear()
+    def tearDown(self):
+        for ref in set(self.refs):
+            try:v7.v7_release_transfer(ref)
+            except ValueError:pass
+        local.V8_MANAGER.jobs.clear();cloud.V8_MANAGER.jobs.clear()
+    def get(self,app,name,**args):
+        bad,r=rpc(app,name,**args);self.assertFalse(bad,r);return r
+    def prepare(self,app,key,totals=TOTALS):
+        return self.get(app,"v8_prepare_review",transfer_ref=self.ref,chatgpt=totals,request_id=key)
+    def result(self,app,p):
+        r=self.get(app,"v8_review_result",request_id=p["request_id"],review_ref=p["review_ref"],preview_sha256=p["preview_sha256"])
+        if r.get("report"):self.refs.append(r["report"]["transfer_ref"])
+        return r
+    def check_report(self,app,r):
+        report=r["report"]
+        d=self.get(app,"v8_download_chunk",transfer_ref=report["transfer_ref"])
+        raw=base64.b64decode(d["data_base64"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(),report["sha256"])
+        self.assertEqual(d["file_sha256"],report["sha256"])
+        self.assertTrue(d["complete"])
+        self.assertEqual(json.loads(raw)["verification"],r["verification"])
+    def test_common_tools_same_schemas_and_contract(self):
+        self.assertEqual(local.V8_TOOLS,cloud.V8_TOOLS)
+        for app,kind in ((local,"local"),(cloud,"cloud")):
+            status=self.get(app,"v8_status")
+            self.assertEqual(status["contract"],core.CONTRACT)
+            self.assertEqual(status["runtime"],kind)
+            self.assertFalse(status["provider_automatic_retry"])
+            self.assertTrue(status["approval_required"])
+            self.assertEqual(self.get(app,"v8_diagnostics")["external_calls"],0)
+    def test_exclusive_port_real_socket(self):
+        with local.make_server(0) as listener:
+            with self.assertRaises(OSError):local.make_server(listener.server_port)
+            with self.assertRaises(OSError):lc.start_approval_server(listener.server_port)
+    def test_invalid_tool_arguments_and_internal_error_sanitized(self):
+        for app in (local,cloud):
+            bad,r=rpc(app,"v8_status",unexpected="synthetic secret marker")
+            self.assertTrue(bad);self.assertIn("request_id",r);self.assertNotIn("secret marker",json.dumps(r))
+            with patch.dict(app.V8_CALLS,{"v8_diagnostics":lambda: (_ for _ in ()).throw(RuntimeError("secret marker"))}):
+                bad,r=rpc(app,"v8_diagnostics")
+                self.assertTrue(bad);self.assertEqual(r["error_code"],"INTERNAL_TOOL_ERROR")
+                self.assertNotIn("secret marker",json.dumps(r))
+    def test_cloud_blind_approved_once_report_and_replay(self):
+        with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
+            p=self.prepare(cloud,"v8-cloud-001")
+            replay=self.prepare(cloud,"v8-cloud-001")
+            self.assertEqual(p["review_ref"],replay["review_ref"]);self.assertTrue(replay["replayed"])
+            self.assertTrue(rpc(cloud,"v8_prepare_review",transfer_ref=self.ref,chatgpt={"amount":"999","vat":"150"},request_id="v8-cloud-001")[0])
+            stored=cloud.STATE[p["review_ref"]]
+            self.assertNotIn("1000",stored["prompt"]);self.assertNotIn("ChatGPT",stored["prompt"])
+            self.assertFalse(self.result(cloud,p)["external_sent"]);send.assert_not_called()
+            raw=json.dumps({"content":[{"type":"text","text":json.dumps(TOTALS)}]}).encode()
+            send.return_value.__enter__.return_value.read.return_value=raw
+            self.assertEqual(cloud.approve(p["review_ref"],stored["csrf"],stored["sha"])["status"],"completed")
+            with self.assertRaises(ValueError):cloud.approve(p["review_ref"],stored["csrf"],stored["sha"])
+            final=self.result(cloud,p)
+            self.assertTrue(final["passed"]);self.assertTrue(final["all_three_checked"])
+            self.check_report(cloud,final)
+            self.assertEqual(self.result(cloud,p)["report"],final["report"])
+            send.assert_called_once()
+    def test_local_blind_approved_once_and_disagreement(self):
+        with patch.dict(local.LOCAL_CLAUDE,{"enabled":True}),patch.dict(lc.RUNNER,{"run":lambda prompt:json.dumps({"amount":"1000.01","vat":"150"})}),patch("urllib.request.urlopen") as send:
+            p=self.prepare(local,"v8-local-001")
+            stored=lc.STATE[p["review_ref"]];self.assertNotIn("1000",stored["prompt"]);self.assertNotIn("ChatGPT",stored["prompt"])
+            self.assertFalse(self.result(local,p)["external_sent"])
+            lc.approve(p["review_ref"],stored["csrf"],stored["sha"])
+            for _ in range(100):
+                final=self.result(local,p)
+                if final["status"]=="completed":break
+                time.sleep(.02)
+            self.assertEqual(final["status"],"completed")
+            self.assertFalse(final["passed"]);self.assertEqual(final["verification"]["rows"]["amount"]["claude_delta"],"0.01")
+            self.check_report(local,final)
+            with self.assertRaises(ValueError):lc.approve(p["review_ref"],stored["csrf"],stored["sha"])
+            send.assert_not_called()
+    def test_provider_429_no_retry_and_no_false_delivery(self):
+        with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
+            p=self.prepare(cloud,"v8-cloud-429");stored=cloud.STATE[p["review_ref"]]
+            send.side_effect=urllib.error.HTTPError("https://example.invalid",429,"private message",{"Retry-After":"60"},io.BytesIO(b"secret marker"))
+            failure=cloud.approve(p["review_ref"],stored["csrf"],stored["sha"])
+            self.assertFalse(failure["retry"]);self.assertEqual(failure["error_code"],"PROVIDER_RATE_LIMIT")
+            r=self.result(cloud,p);self.assertEqual(r["error_code"],"PROVIDER_RATE_LIMIT")
+            self.assertIsNone(r["external_sent"]);self.assertTrue(r["provider_attempted"])
+            self.assertEqual(r["retry_after_seconds"],60);self.assertNotIn("secret marker",json.dumps(r))
+            self.result(cloud,p);send.assert_called_once()
+    def test_wrong_hash_expired_and_restart_never_dispatch(self):
+        with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
+            p=self.prepare(cloud,"v8-cloud-expire")
+            self.assertTrue(rpc(cloud,"v8_review_result",request_id=p["request_id"],review_ref=p["review_ref"],preview_sha256="0"*64)[0])
+            cloud.V8_MANAGER.jobs[p["request_id"]]["expires"]=0
+            self.assertTrue(rpc(cloud,"v8_review_result",request_id=p["request_id"],review_ref=p["review_ref"],preview_sha256=p["preview_sha256"])[0])
+            send.assert_not_called()
+    def test_provider_not_configured_fails_closed(self):
+        with patch.dict(local.LOCAL_CLAUDE,{"enabled":False}),patch.object(cloud,"LIVE",False),patch("urllib.request.urlopen") as send:
+            for app in (local,cloud):
+                self.assertTrue(rpc(app,"v8_prepare_review",transfer_ref=self.ref,chatgpt=TOTALS,request_id="disabled-123")[0])
+            send.assert_not_called()
+    def test_cloud_tunnel_alive_but_unhealthy_recycles_child(self):
+        import cloud_tunnel as tunnel
+        from unittest.mock import MagicMock
+        proc=MagicMock();proc.poll.return_value=None
+        good=MagicMock();good.__enter__.return_value.status=200
+        tunnel.STOP.clear()
+        with patch.object(tunnel.subprocess,"Popen",return_value=proc),patch.object(tunnel.STOP,"wait",return_value=False),patch.object(tunnel,"_terminate") as terminate,patch("urllib.request.urlopen",side_effect=[good]+[urllib.error.URLError("test")] * tunnel.MAX_UNHEALTHY_AFTER_READY) as probe:
+            tunnel._run_child("synthetic-tunnel","test-only","test-only")
+            self.assertEqual(tunnel.status(),"unhealthy_restart_pending")
+            self.assertIsNone(tunnel.PROC)
+            self.assertEqual(probe.call_count,1+tunnel.MAX_UNHEALTHY_AFTER_READY)
+            terminate.assert_called_once_with(proc)
+    def test_tricky_column_names_never_overwrite_fact(self):
+        from v7_local_files import facts
+        out=facts({"analysis":{"numeric_columns":[{"column":1,"sum":"2"},{"column":2,"sum":"3"}],
+                               "first_row":["A B","A_B"],"rows":2,"columns":2}})
+        self.assertEqual(out["sum_A_B"],"2")
+        self.assertEqual(out["sum_A_B__col2"],"3")
+    def test_no_dispatch_for_notifications_and_malformed_protocol(self):
+        for app in (local,cloud):
+            self.assertIsNone(app.rpc({"jsonrpc":"2.0","method":"tools/call","params":{"name":"v8_prepare_review"}}))
+            self.assertIn("error",app.rpc({"jsonrpc":"1.0","id":5,"method":"tools/list"}))
+            self.assertTrue(rpc(app,["bad"])[0])
+    def test_parallel_identical_prepare_allocates_one_review(self):
+        with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
+            out=[]
+            t=[threading.Thread(target=lambda:out.append(self.prepare(cloud,"v8-parallel-001"))) for _ in range(8)]
+            for x in t:x.start()
+            for x in t:x.join()
+            self.assertEqual(len(out),8)
+            self.assertEqual(len({x["review_ref"] for x in out}),1)
+            self.assertEqual(sum(not x["replayed"] for x in out),1)
+            send.assert_not_called()
+if __name__=="__main__":unittest.main()

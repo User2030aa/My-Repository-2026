@@ -21,7 +21,7 @@ from v7_exchange import manifest
 from v7_file_engine import csv_reference, STREAM_FORMATS, STREAM_MAX_BYTES, STREAM_MAX_CELLS, STREAM_MAX_LINE
 from v7_verification import reconcile
 
-VERSION = "7.0.0-preview.7"
+from v8_core import VERSION, CONTRACT, BOOT
 CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
 QUOTA = 32 * 1024 * 1024
 MAX_TRANSFERS = 8
@@ -118,7 +118,7 @@ def _get(ref,allow_revoked=False):
 def v7_status():
     with LOCK:
         _prune()
-        return {"version":VERSION, "enabled":enabled(), "synthetic_only":not public_staging_enabled(),
+        return {"version":VERSION, "contract":CONTRACT, "runtime_instance":BOOT, "enabled":enabled(), "synthetic_only":not public_staging_enabled(),
                 "public_nonconfidential_staging_enabled":public_staging_enabled(),
                 "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
                 "ttl_seconds":TTL,"raw_provider_dispatch":False,
@@ -249,6 +249,9 @@ def review_inputs(transfer_ref):
         t=_get(transfer_ref)
         if t["scope"]!="synthetic" or not t["verified"] or t["size"]>128*1024:
             raise ValueError("Verified small numeric synthetic CSV required")
+        if not verify_transfer(t["path"],t["size"],t["sha"]):
+            t["verified"]=False
+            raise ValueError("Staging integrity failed")
         groups=[{"amount":Decimal(0),"vat":Decimal(0)} for _ in range(2)]
         count=0
         with t["path"].open(encoding="utf-8-sig",newline="") as stream:
@@ -266,6 +269,8 @@ def review_inputs(transfer_ref):
         if count<4:
             raise ValueError("At least two rows per aggregate bucket required")
         reference=_reference(transfer_ref)["totals"]
+        if any(sum(g[k] for g in groups)!=Decimal(reference[k]) for k in reference):
+            raise ValueError("Staging integrity failed")
         return {"groups":[{k:str(v) for k,v in g.items()} for g in groups],
                 "reference":reference,"sha256":t["sha"]}
 

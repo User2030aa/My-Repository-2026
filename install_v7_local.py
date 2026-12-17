@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "7.0.0-local-preview.7"
+from v8_core import LOCAL_VERSION as VERSION
 FILES = (
     "v7_local.py", "v7_local_claude.py", "v7_local_files.py", "v7_mcp_adapter.py", "v7_file_engine.py", "v7_transfer.py",
-    "v7_verification.py", "v7_exchange.py", "v7_resume_store.py", "cloud_files.py", "cloud_media.py",
+    "v7_verification.py", "v7_exchange.py", "v7_resume_store.py", "v8_core.py", "cloud_files.py", "cloud_media.py",
     "Start-V7-Local.ps1", "Start-AskClaude7.cmd", "V7_LOCAL_SETUP.md",
+    "Start-AskClaude8.cmd", "Start-V8-Local.ps1", "Register-AskClaude8-Startup.ps1", "V8_RELEASE.md",
     "prepare_media_assets.py", "requirements-media.txt", "requirements-files.txt",
 )
 
@@ -74,7 +75,7 @@ def main():
     if args.install_dir is None:
         local=os.environ.get("LOCALAPPDATA")
         if sys.platform!="win32" or not local:p.error("Use --install-dir outside Windows")
-        args.install_dir=Path(local)/"AskClaude7"/VERSION
+        args.install_dir=Path(local)/"AskClaude8"/VERSION
     target=install(Path(__file__).resolve().parent,args.install_dir)
     print("Verified installation:",target,flush=True)
     if args.start:

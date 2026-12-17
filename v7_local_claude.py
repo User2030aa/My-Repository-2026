@@ -35,6 +35,7 @@ from urllib.parse import parse_qs
 
 import v7_mcp_adapter as v7
 import v7_local_files
+from v8_core import ExclusiveLoopbackServer
 from v7_verification import reconcile
 
 TTL = 600
@@ -372,6 +373,8 @@ def _execute(ref):
         prompt, kind, columns = task["prompt"], task["kind"], task.get("columns")
     try:
         with RUN_LOCK:
+            if time.monotonic()>=task["expiry"]:
+                raise ClaudeFailure("APPROVAL_EXPIRED","Approval expired in the local queue; request a new approval.",False)
             reply = RUNNER["run"](prompt)
         if kind == "totals":
             result = parse_totals(reply, columns)
@@ -463,7 +466,8 @@ def _file_result(base, result, reference, chatgpt, provenance):
         raise ValueError("chatgpt facts must use keys from: " + ", ".join(reference))
     keys = [k for k in reference if k in chatgpt]
     check = reconcile(check_totals(chatgpt, keys), {k: claude[k] for k in keys}, {k: reference[k] for k in keys})
-    out.update(check, model_result_provenance={"chatgpt": "caller_supplied", **provenance},comparison_scope="selected_facts",all_three_checked=set(keys)==set(reference),compared_facts=len(keys),reference_facts=len(reference))
+    out.update(check, model_result_provenance={"chatgpt": "caller_supplied", **provenance},comparison_scope="selected_facts",all_three_checked=set(keys)==set(reference),compared_facts=len(keys),reference_facts=len(reference),
+               verification_status="complete" if set(keys)==set(reference) else "partial")
     return out
 
 
@@ -574,7 +578,7 @@ class ApprovalHandler(BaseHTTPRequestHandler):
 
 
 def start_approval_server(port=APPROVAL_PORT, open_browser=False, audit_log=None):
-    server = ThreadingHTTPServer(("127.0.0.1", port), ApprovalHandler)
+    server = ExclusiveLoopbackServer(("127.0.0.1", port), ApprovalHandler)
     PORT["value"] = server.server_port
     SETTINGS.update(open_browser=bool(open_browser), audit_log=str(audit_log) if audit_log else None)
     threading.Thread(target=server.serve_forever, daemon=True).start()

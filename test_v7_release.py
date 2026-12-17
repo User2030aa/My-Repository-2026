@@ -26,7 +26,7 @@ class V7ReleaseTests(unittest.TestCase):
                     names={t["name"] for t in tools}
                     report=json.loads(call("tools/call",{"name":"bridge_status","arguments":{}})["content"][0]["text"])
                     if flag=="approved":
-                        self.assertEqual(info["version"],"7.0.0-preview.7")
+                        self.assertEqual(info["version"],"8.0.0-rc.1")
                         self.assertEqual(report["v7_tool_count"],15)
                         self.assertEqual(sum(n.startswith("v7_") and n not in {x["name"] for x in cloud_private.TOOLS} for n in names),15)
                         self.assertTrue(report["v7_self_test"]["passed"])
