@@ -1,4 +1,5 @@
-"""Standalone loopback V7 MCP for synthetic staging; never dispatches providers."""
+"""Standalone loopback V7 MCP for synthetic staging. Dispatches no provider unless started
+with --local-claude, which adds owner-approved local Claude Code reviews."""
 import argparse
 import csv
 import copy
@@ -6,8 +7,9 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import v7_mcp_adapter as v7
+import v7_local_claude
 
-VERSION="7.0.0-local-preview.3"
+VERSION="7.0.0-local-preview.4"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
 LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
@@ -16,6 +18,19 @@ for tool in LOCAL_TOOLS:
         tool['inputSchema']['properties'].pop('public_data',None)
         tool['description']='Reserve temporary staging for synthetic data only.'
 LOCAL_CALLS=v7.CALLS
+LOCAL_CLAUDE={"enabled":False}
+
+def enable_local_claude(approval_port=v7_local_claude.APPROVAL_PORT):
+    """Turn on owner-approved local Claude reviews and start the loopback approval page."""
+    server=v7_local_claude.start_approval_server(approval_port)
+    LOCAL_CLAUDE["enabled"]=True
+    return server
+
+def tools():
+    return LOCAL_TOOLS+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
+
+def calls():
+    return {**LOCAL_CALLS,**(v7_local_claude.CALLS if LOCAL_CLAUDE["enabled"] else {})}
 
 def rpc(message):
     if not isinstance(message,dict) or message.get("jsonrpc")!="2.0":
@@ -38,23 +53,25 @@ def rpc(message):
                    "serverInfo":{"name":"ask-claude-v7-local-synthetic","version":VERSION},
                    "capabilities":{"tools":{"listChanged":False}}})
     if method=="ping": return ok({})
-    if method=="tools/list": return ok({"tools":LOCAL_TOOLS})
+    if method=="tools/list": return ok({"tools":tools()})
     if method!="tools/call": return error(-32601,"Method not found")
     try:
         name=params.get("name")
         args=params.get("arguments",{})
-        if name not in LOCAL_CALLS or not isinstance(args,dict):
+        available=calls()
+        if name not in available or not isinstance(args,dict):
             raise ValueError("Unsupported local operation")
         if name=="v7_upload_start" and (args.get("synthetic") is not True or args.get("public_data",False) is not False):
             raise ValueError("Standalone runtime accepts synthetic data only")
         if name=="v7_status":
             value={**v7.v7_status(),"version":VERSION,"enabled":True,
                    "transport":"loopback only; separate approved secure tunnel if configured",
-                   "live_provider_enabled":False,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+                   "live_provider_enabled":LOCAL_CLAUDE["enabled"],
+                   "live_provider":"claude_code_local_owner_approved" if LOCAL_CLAUDE["enabled"] else None,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         elif name=="v7_file_capabilities":
             value={**v7.v7_file_capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         else:
-            value=LOCAL_CALLS[name](**args)
+            value=available[name](**args)
         bad=False
     except (ValueError,TypeError,KeyError,OSError,ArithmeticError,csv.Error):
         value={"error":"Invalid or unsupported synthetic local request"};bad=True
@@ -74,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/mcp":
             self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers()
         elif self.path=="/healthz":
-            body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":False}).encode()
+            body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":LOCAL_CLAUDE["enabled"]}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
         else:self.send_error(404)
     def do_POST(self):
@@ -105,12 +122,17 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port",type=int,default=18765)
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--local-claude",action="store_true",help="Allow owner-approved local Claude Code reviews")
+    parser.add_argument("--approval-port",type=int,default=v7_local_claude.APPROVAL_PORT)
     args=parser.parse_args()
     if args.self_test:
         result=v7.v7_self_test()
         print(json.dumps({"version":VERSION,**result}))
         return 0 if result["passed"] else 1
-    # Explicit standalone mode. No API credentials are read or used.
+    # No API credentials are read or used. --local-claude uses the signed-in Claude Code CLI.
+    if args.local_claude:
+        enable_local_claude(args.approval_port)
+        print(f"local Claude reviews on; approval page http://127.0.0.1:{v7_local_claude.PORT['value']}/review/<ref>",flush=True)
     with make_server(args.port) as server:
         print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
         try:server.serve_forever()
