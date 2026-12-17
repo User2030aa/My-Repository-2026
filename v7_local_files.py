@@ -58,14 +58,18 @@ SLOT = threading.BoundedSemaphore(1)
 
 
 def ffprobe_path():
-    found = shutil.which("ffprobe")
-    if found:
-        return found
-    ffmpeg = shutil.which("ffmpeg")
-    if ffmpeg:
-        candidate = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
-        if candidate.is_file():
-            return str(candidate)
+    """ffprobe on PATH, or next to ffmpeg. None when missing or when the lookup fails."""
+    try:
+        found = shutil.which("ffprobe")
+        if found:
+            return found
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            candidate = Path(ffmpeg).with_name("ffprobe.exe" if os.name == "nt" else "ffprobe")
+            if candidate.is_file():
+                return str(candidate)
+    except Exception:  # a broken PATH entry must not take the file reader down
+        pass
     return None
 
 

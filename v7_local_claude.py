@@ -278,7 +278,7 @@ def v7_local_claude_file(transfer_ref, format, question=None, chatgpt_analysis=N
                     else 'There are no facts to report for this file; use "facts": {}.')
                  + " Leave agree and disagree empty when there is no ChatGPT analysis.")
     parts.append("Reader output:\n" + reader)
-    if read.get("analysis_kind") == "streaming_summary" and read["bytes"] <= MAX_FILE_BYTES:
+    if v7_local_files.parser_for(read["requested_format"]) == "stream" and read["bytes"] <= MAX_FILE_BYTES:
         # Small text and table files: the whole file, so Claude can name rows and lines.
         parts.append("File text:\n" + _synthetic_text(transfer_ref)[0])
     prompt = "\n\n".join(parts)

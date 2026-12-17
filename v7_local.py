@@ -78,7 +78,7 @@ def rpc(message):
                    "live_provider_enabled":LOCAL_CLAUDE["enabled"],
                    "live_provider":"claude_code_local_owner_approved" if LOCAL_CLAUDE["enabled"] else None,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         elif name=="v7_file_capabilities":
-            value={**v7.v7_file_capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+            value={**v7_local_files.capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         else:
             value=available[name](**args)
         bad=False
