@@ -17,10 +17,10 @@ jobs:
       CLOUD_CLAUDE_LIVE: ''
       ANTHROPIC_API_KEY: ''
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
       - name: Install pinned dependencies (same command as the Render media build)
@@ -35,7 +35,7 @@ jobs:
         shell: bash
       - name: Keep the full log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: test-results-linux
           path: test_results_linux.log
