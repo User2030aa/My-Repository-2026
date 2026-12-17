@@ -78,6 +78,20 @@ def _has(module):
     return importlib.util.find_spec(module) is not None
 
 
+def offline_media_readiness():
+    """Require explicit local opt-in, reviewed assets and installed offline runtimes."""
+    import cloud_media
+    enabled=os.getenv("V7_LOCAL_OFFLINE_MEDIA")=="approved"
+    ocr=enabled and _has("tesserocr") and _has("PIL") and all(
+        (cloud_media.ASSETS/name).is_file() for name in ("eng.traineddata","ara.traineddata"))
+    decoder=enabled and _has("imageio_ffmpeg") and _has("numpy")
+    speech=decoder and _has("pywhispercpp") and (cloud_media.ASSETS/"ggml-tiny-q5_1.bin").is_file()
+    return {"media_enabled":enabled,"ocr_prerequisites_present":ocr,
+            "pdf_ocr_prerequisites_present":ocr and _has("pypdfium2"),
+            "speech_prerequisites_present":speech,"ffmpeg_available":decoder,
+            "asset_hashes_verified_on_use":True}
+
+
 def document_formats():
     kinds = dict(DOCUMENTS)
     if not _has("xlrd"):
@@ -93,6 +107,13 @@ def local_formats():
     kinds = document_formats()
     if ffprobe_path():
         kinds.update({ext: f"{kind.capitalize()} metadata through ffprobe" for ext, kind in MEDIA.items()})
+    ready=offline_media_readiness()
+    if ready["ocr_prerequisites_present"]:
+        kinds.update({ext:"Image statistics and bounded offline OCR" for ext in IMAGES})
+    if ready["pdf_ocr_prerequisites_present"] and "pdf" in kinds:kinds["pdf"]="PDF text and bounded offline scanned-page OCR"
+    if ready["ffmpeg_available"]:
+        import cloud_media
+        kinds.update({ext:"Bounded offline video/audio preview" for ext in cloud_media.AUDIO_FORMATS})
     kinds.update({ext: "Archive entry list, never extracted" for ext in ARCHIVES})
     return kinds
 
@@ -176,6 +197,17 @@ def media_probe(raw, ext, probe):
 
 
 def worker(ext, raw, probe=None):
+    # The -I reader only loads sibling modules from this verified package.
+    sys.path.insert(0,str(Path(__file__).resolve().parent))
+    ready=offline_media_readiness()
+    if ready["media_enabled"]:
+        import cloud_media
+        if ready["speech_prerequisites_present"]:os.environ["CLOUD_SPEECH_PREVIEW"]="approved"
+        else:os.environ.pop("CLOUD_SPEECH_PREVIEW",None)
+        if ready["ffmpeg_available"] and ext in cloud_media.AUDIO_FORMATS:
+            analysis=cloud_media.video(raw,ext) if ext in cloud_media.VIDEO_FORMATS else cloud_media.audio(raw,ext)
+            return {"format":ext,"bytes":len(raw),"sha256":hashlib.sha256(raw).hexdigest(),
+                    "synthetic_only":True,"analysis":analysis,"external_calls":0}
     if ext in document_formats():
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import cloud_files
@@ -200,6 +232,17 @@ def worker(ext, raw, probe=None):
         # cloud_files lists only its own kinds; xlsm is read the same way as xlsx.
         result = cloud_files.analyze("xlsx" if ext == "xlsm" else ext, raw)
         result["format"] = ext
+        if ext in IMAGES and ready["ocr_prerequisites_present"]:
+            from PIL import Image
+            import cloud_media
+            with Image.open(io.BytesIO(raw)) as im:
+                im.seek(0);result["analysis"].update(cloud_media.ocr_image(im))
+        elif ext=="pdf" and ready["pdf_ocr_prerequisites_present"]:
+            import cloud_media
+            from pypdf import PdfReader
+            pages=[page.extract_text() or "" for page in PdfReader(io.BytesIO(raw),strict=True).pages]
+            ocr=cloud_media.ocr_pdf(raw,pages)
+            result["analysis"].update(ocr_performed=any(x.get("ocr_performed") for x in ocr),ocr_pages=ocr,ocr_page_limit=2)
         return result
     if ext in ARCHIVES:
         analysis = zip_listing(raw)
@@ -245,6 +288,7 @@ def run_worker(ext, raw):
         raise ValueError("File reader busy; try again in a moment")
     try:
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG") if k in os.environ}
+        if os.getenv("V7_LOCAL_OFFLINE_MEDIA")=="approved":env["V7_LOCAL_OFFLINE_MEDIA"]="approved"
         command = [sys.executable, "-I", str(Path(__file__).resolve()), ext, ffprobe_path() or ""]
         done = subprocess.run(command, input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
                               timeout=WORKER_SECONDS, check=False)
@@ -264,8 +308,12 @@ def facts(result):
     def put(key, value):
         if isinstance(value, bool) or value is None:
             return
-        if isinstance(value, (int, float)) or (isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,18}(?:\.[0-9]{1,6})?", value)):
-            out[key] = str(value)
+        from v7_file_engine import bounded_decimal
+        try:
+            number=bounded_decimal(value,aggregate=True)
+        except ValueError:
+            return
+        out[key]=format(number,"f")
 
     def table(prefix, t):
         put(prefix + "rows", t.get("rows"))
@@ -275,7 +323,7 @@ def facts(result):
             i = col["column"]
             name = str(header[i - 1]).strip() if i - 1 < len(header) and str(header[i - 1]).strip() else f"column_{i}"
             name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:40] or f"column_{i}"
-            put(f"{prefix}sum_{name}", col.get("sum"))
+            if col.get("complete",True):put(f"{prefix}sum_{name}", col.get("sum"))
 
     for key in ("pages", "paragraphs", "slides", "words", "lines", "characters", "sheet_count", "width", "height",
                 "frames", "duration_seconds", "entries", "files", "uncompressed_bytes", "audio_streams", "video_streams",
@@ -324,10 +372,10 @@ def capabilities():
     v7 = _v7()
     base = v7.v7_file_capabilities()
     base.update(worker_mode="windows_local_documents", native_formats=local_formats(),
-                max_analysis_bytes=MAX_LOCAL_BYTES, any_other_format="generic profile: type signature, size, entropy, printable text",
+                max_analysis_bytes=MAX_LOCAL_BYTES, media_readiness=offline_media_readiness(), any_other_format="generic profile: type signature, size, entropy, printable text",
                 ffprobe_available=bool(ffprobe_path()), download_tool="v7_download_chunk",
                 analysis_scope="synthetic files: documents, tables, images, audio/video metadata, zip listings, generic profile for anything else",
-                limitations=["No OCR, transcription or frame-by-frame video analysis on this computer.",
+                limitations=["Offline OCR/transcription and sampled video preview require --offline-media, installed reviewed runtimes and hash-verified assets; not full semantic video analysis.",
                              "Macros, formulas, embedded objects and external links are never run or followed.",
                              "Zip archives are listed, never extracted. Encrypted PDFs are refused.",
                              "Each reader runs in a child process with a 25-second limit; 8 MiB per file."])
@@ -335,37 +383,10 @@ def capabilities():
 
 
 def v7_download_chunk(transfer_ref, offset=0, length=None):
-    """Read a verified synthetic staged file back in base64 chunks."""
-    v7 = _v7()
-    length = v7.CHUNK if length is None else length
-    if type(offset) is not int or type(length) is not int or offset < 0 or not 0 < length <= v7.CHUNK:
-        raise ValueError(f"offset >= 0 and 1 <= length <= {v7.CHUNK}")
-    with v7.LOCK:
-        t = v7._get(transfer_ref)
-        if not t["verified"] or t["scope"] != "synthetic":
-            raise ValueError("Only verified synthetic transfers can be downloaded")
-        if offset > t["size"]:
-            raise ValueError("Offset past the end of the file")
-        with t["path"].open("rb") as f:
-            f.seek(offset)
-            data = f.read(length)
-        size, sha = t["size"], t["sha"]
-    return {"offset": offset, "bytes": len(data), "data_base64": base64.b64encode(data).decode(),
-            "chunk_sha256": hashlib.sha256(data).hexdigest(), "file_size": size, "file_sha256": sha,
-            "complete": offset + len(data) >= size}
-
+    return _v7().v7_download_chunk(transfer_ref,offset,length)
 
 def stage_bytes(raw):
-    """Stage bytes this computer produced (a Claude report) as a verified synthetic transfer."""
-    v7 = _v7()
-    sha = hashlib.sha256(raw).hexdigest()
-    ref = v7.v7_upload_start(len(raw), sha, True)["transfer_ref"]
-    for offset in range(0, len(raw), v7.CHUNK):
-        piece = raw[offset:offset + v7.CHUNK]
-        v7.v7_upload_chunk(ref, offset, base64.b64encode(piece).decode(), hashlib.sha256(piece).hexdigest())
-    if not v7.v7_verify_transfer(ref)["verified"]:
-        raise ValueError("Report staging failed")
-    return {"transfer_ref": ref, "bytes": len(raw), "sha256": sha}
+    return _v7().stage_synthetic_bytes(raw)
 
 
 S = {"type": "string"}
@@ -382,3 +403,4 @@ CALLS = {"v7_file_capabilities": capabilities, "v7_analyze_file": local_analyze,
 
 if __name__ == "__main__":
     _main()
+

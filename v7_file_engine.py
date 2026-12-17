@@ -6,13 +6,112 @@ import json
 import re
 import sys
 from pathlib import Path
-from decimal import Decimal, InvalidOperation, getcontext
+from decimal import Decimal, InvalidOperation, localcontext
 
 STREAM_FORMATS = frozenset(("csv", "tsv", "txt", "md"))
 STREAM_MAX_BYTES = 32 * 1024 * 1024
 STREAM_MAX_LINE = 65536
 STREAM_MAX_CELLS = 2_000_000
-STREAM_NUMBER = re.compile(r"[+-]?[0-9]{1,14}(?:\.[0-9]{1,8})?\Z")
+# Bounded decimal strings, including scientific notation. Never round CSV/text values.
+STREAM_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,3})?\Z")
+MAX_DECIMAL_DIGITS = 32
+MAX_DECIMAL_EXPONENT = 24
+EXACT_PRECISION = 96
+FINANCIAL_HEADER = re.compile(r"(?:^|[^a-z0-9])(?:amount|vat|tax|net|gross|cost|price|total|quantity|qty|balance|paid|discount|rejection|on_hand|reorder_level)(?:$|[^a-z0-9])|المبلغ|الضريبة|السعر|التكلفة|الإجمالي|الرصيد|الكمية", re.I)
+
+def bounded_decimal(value, *, aggregate=False):
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a numeric amount")
+    x = str(value).strip()
+    if len(x) > (128 if aggregate else 72) or not STREAM_NUMBER.fullmatch(x):
+        raise ValueError("Invalid numeric amount")
+    try:
+        number = Decimal(x)
+    except InvalidOperation:
+        raise ValueError("Invalid numeric amount") from None
+    if (not number.is_finite() or len(number.as_tuple().digits)>(80 if aggregate else MAX_DECIMAL_DIGITS)
+            or abs(number.as_tuple().exponent)>(36 if aggregate else MAX_DECIMAL_EXPONENT)
+            or (number and abs(number.adjusted())>(36 if aggregate else MAX_DECIMAL_EXPONENT))):
+        raise ValueError("Numeric amount exceeds supported precision or range")
+    return number
+
+def excel_number(value):
+    """Normalize typed spreadsheet numbers to Excel's 15 significant decimal digits.
+
+    Text cells and CSV never undergo this normalization. Apply only when the cell
+    is explicitly numeric; document the policy and use exact Decimal aggregation.
+    """
+    original=bounded_decimal(value)
+    with localcontext() as ctx:
+        ctx.prec=15
+        normalized=+original
+    result=format(normalized,"f")
+    return result.rstrip("0").rstrip(".") if "." in result else result
+
+def table_summary(rows, *, header=True, max_rows=None, max_cells=STREAM_MAX_CELLS,
+                  max_columns=64, rectangular=False):
+    """Shared bounded table reader with explicit invalid-cell accounting.
+
+    A mixed or incomplete numeric column never emits a supposedly valid sum.
+    Pure text columns are not forced numeric unless their header indicates money
+    or quantities. Row samples contain positions only, never rejected values.
+    """
+    first=[]; width=n=seen=0
+    counts=[]; nonempty=[]; sums=[]; invalid_examples=[]; missing_examples=[]
+    iterator=iter(rows)
+    with localcontext() as ctx:
+        ctx.prec=EXACT_PRECISION
+        for row in iterator:
+            row=list(row); n+=1; seen+=len(row)
+            if not row or len(row)>max_columns or seen>max_cells or (max_rows is not None and n>max_rows):
+                raise ValueError("Table size limit")
+            if n==1:
+                first=[str(x if x is not None else "")[:100] for x in row]
+                if header is None:
+                    # Office sheets may be headerless. Any numeric first cell keeps the row.
+                    header=not any(STREAM_NUMBER.fullmatch(x.strip()) for x in first)
+            if rectangular and n>1 and len(row)!=width:
+                raise ValueError("Inconsistent row width")
+            width=max(width,len(row))
+            if len(counts)<width:
+                extra=width-len(counts)
+                counts.extend([0]*extra);nonempty.extend([0]*extra);sums.extend([Decimal(0)]*extra)
+                invalid_examples.extend([[] for _ in range(extra)])
+                missing_examples.extend([[] for _ in range(extra)])
+            if n==1 and header:
+                continue
+            for i in range(width):
+                v=row[i] if i<len(row) else None
+                x=str(v).strip() if v is not None else ""
+                if not x:
+                    if len(missing_examples[i])<8:missing_examples[i].append(n)
+                    continue
+                nonempty[i]+=1
+                try:
+                    number=bounded_decimal(x)
+                except ValueError:
+                    if len(invalid_examples[i])<8:invalid_examples[i].append(n)
+                    continue
+                counts[i]+=1;sums[i]+=number
+    data_rows=max(0,n-int(header and n>0))
+    columns=[]
+    for i in range(width):
+        expected=bool(header and i<len(first) and FINANCIAL_HEADER.search(first[i]))
+        if not (counts[i] or expected):
+            continue
+        invalid=nonempty[i]-counts[i]
+        missing=data_rows-nonempty[i]
+        complete=bool(data_rows and not invalid and not missing)
+        columns.append({"column":i+1,"numeric_count":counts[i],"nonempty":nonempty[i],
+            "invalid_count":invalid,"missing_count":missing,"complete":complete,
+            "sum":str(sums[i]) if complete else None,
+            "invalid_row_examples":invalid_examples[i],"missing_row_examples":missing_examples[i]})
+    incomplete=[c["column"] for c in columns if not c["complete"]]
+    return {"rows":n,"data_rows":data_rows,"columns":width,"first_row":first[:64],
+            "numeric_columns":columns,"header_excluded_from_totals":header,
+            "numeric_summary_complete":bool(columns) and not incomplete,
+            "incomplete_numeric_columns":incomplete,
+            "numeric_policy":"exact_decimal; incomplete numeric columns have no sum"}
 
 def stream_summary(binary, format):
     """Bounded-memory UTF-8 text or single-record-per-line tabular summary."""
@@ -55,40 +154,16 @@ def stream_summary(binary, format):
         analysis = {"characters": characters, "lines": lines, "words": words,
                     "excerpt": excerpt, "excerpt_truncated": characters > len(excerpt)}
     elif format in ("csv", "tsv"):
-        first = []
-        width = rows = cells = 0
-        counts = []
-        nonempty = []
-        sums = []
-        while line := source.readline(STREAM_MAX_LINE+1):
-            if len(line) > STREAM_MAX_LINE:
-                raise ValueError("record length limit")
-            # Strictly one physical record per line; quoted multiline records
-            # are intentionally rejected by this large-file route.
-            row = next(csv.reader([line], delimiter="," if format=="csv" else "\t", strict=True))
-            if not row or len(row)>64:
-                raise ValueError("column limit")
-            rows += 1
-            if rows == 1:
-                width = len(row)
-                first = [v[:100] for v in row]
-                counts, nonempty, sums = [0]*width, [0]*width, [Decimal(0)]*width
-            if len(row)!=width:
-                raise ValueError("inconsistent row width")
-            cells += width
-            if cells > STREAM_MAX_CELLS:
-                raise ValueError("cell limit")
-            for i, value in enumerate(row if rows>1 else []):
-                x = value.strip()
-                if not x: continue
-                nonempty[i] += 1
-                if STREAM_NUMBER.fullmatch(x):
-                    sums[i] += Decimal(x)
-                    counts[i] += 1
-        analysis={"rows":rows,"columns":width,"first_row":first,
-                  "numeric_columns":[{"column":i+1,"numeric_count":counts[i],
-                     "nonempty":nonempty[i],"sum":str(sums[i])} for i in range(width) if counts[i]],
-                  "header_excluded_from_totals":True}
+        def records():
+            while line := source.readline(STREAM_MAX_LINE+1):
+                if len(line)>STREAM_MAX_LINE:
+                    raise ValueError("Record length limit")
+                # Bounded single physical record; multiline quoted fields fail closed.
+                yield next(csv.reader([line],delimiter="," if format=="csv" else "\t",strict=True))
+        analysis=table_summary(records(),header=True,rectangular=True)
+        if not analysis["rows"]:
+            raise ValueError("Empty table")
+
     else:
         raise ValueError("unsupported stream format")
     if not size:
@@ -107,7 +182,6 @@ if __name__ == "__main__":
             raise ValueError("unsupported streaming worker platform")
         # Windows uses only the fixed-buffer text/table parser and the parent
         # process timeout; no compressed/binary/media parsers or POSIX rlimits.
-        getcontext().prec=40
         print(json.dumps(stream_summary(sys.stdin.buffer,sys.argv[1]),ensure_ascii=True))
     except (ValueError, OSError, ArithmeticError, csv.Error, IndexError):
         raise SystemExit(1)
@@ -131,22 +205,21 @@ def csv_reference(path, columns, encoding="utf-8-sig"):
         raise ValueError("Unique columns required")
     totals = dict.fromkeys(columns, Decimal(0))
     count = 0
-    with Path(path).open(encoding=encoding, newline="") as stream:
-        reader = csv.DictReader(stream)
+    with Path(path).open(encoding=encoding,newline="") as stream, localcontext() as ctx:
+        ctx.prec=EXACT_PRECISION
+        reader=csv.DictReader(stream,strict=True)
         if not reader.fieldnames or not set(columns).issubset(reader.fieldnames):
             raise ValueError("Missing required columns")
-        if len(set(reader.fieldnames)) != len(reader.fieldnames):
-            raise ValueError("Duplicate headers")
+        if len(set(reader.fieldnames))!=len(reader.fieldnames) or len(reader.fieldnames)>64:
+            raise ValueError("Duplicate or excessive headers")
         for row in reader:
             if None in row or any(value is None for value in row.values()):
-                raise ValueError(f"Malformed row {reader.line_num}")
+                raise ValueError("Malformed row")
+            count+=1
+            if (count+1)*len(reader.fieldnames)>STREAM_MAX_CELLS:
+                raise ValueError("Cell limit")
             for key in columns:
-                try:
-                    value = Decimal(row[key])
-                except (InvalidOperation, TypeError) as exc:
-                    raise ValueError(f"Invalid amount at row {reader.line_num}: {key}") from exc
-                if not value.is_finite():
-                    raise ValueError("Non-finite amount")
-                totals[key] += value
-            count += 1
-    return {"rows": count, "totals": {key: str(value) for key, value in totals.items()}}
+                totals[key]+=bounded_decimal(row[key])
+        if not count:
+            raise ValueError("No data rows")
+    return {"rows":count,"totals":{key:str(v) for key,v in totals.items()}}

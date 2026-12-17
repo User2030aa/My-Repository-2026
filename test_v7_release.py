@@ -26,9 +26,9 @@ class V7ReleaseTests(unittest.TestCase):
                     names={t["name"] for t in tools}
                     report=json.loads(call("tools/call",{"name":"bridge_status","arguments":{}})["content"][0]["text"])
                     if flag=="approved":
-                        self.assertEqual(info["version"],"7.0.0-preview.5")
-                        self.assertEqual(report["v7_tool_count"],14)
-                        self.assertEqual(sum(n.startswith("v7_") and n not in {x["name"] for x in cloud_private.TOOLS} for n in names),14)
+                        self.assertEqual(info["version"],"7.0.0-preview.7")
+                        self.assertEqual(report["v7_tool_count"],15)
+                        self.assertEqual(sum(n.startswith("v7_") and n not in {x["name"] for x in cloud_private.TOOLS} for n in names),15)
                         self.assertTrue(report["v7_self_test"]["passed"])
                         self.assertEqual(report["v7_self_test"]["external_calls"],0)
                         result=call("tools/call",{"name":"v7_self_test","arguments":{}})
@@ -43,3 +43,4 @@ class V7ReleaseTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

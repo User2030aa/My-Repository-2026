@@ -21,7 +21,7 @@ from v7_exchange import manifest
 from v7_file_engine import csv_reference, STREAM_FORMATS, STREAM_MAX_BYTES, STREAM_MAX_CELLS, STREAM_MAX_LINE
 from v7_verification import reconcile
 
-VERSION = "7.0.0-preview.5"
+VERSION = "7.0.0-preview.7"
 CHUNK = 64 * 1024  # fits current 150000-byte JSON-RPC transport
 QUOTA = 32 * 1024 * 1024
 MAX_TRANSFERS = 8
@@ -29,7 +29,50 @@ TTL = 600
 LOCK = threading.RLock()
 STATE = {}
 ROOT = tempfile.TemporaryDirectory(prefix="ask-claude-v7-")
+LOCAL_RESUME_STORE=None
+
+def enable_local_resume(root):
+    """Explicit owner CLI option only; never enabled on a cloud service."""
+    global LOCAL_RESUME_STORE
+    from v7_resume_store import ResumeStore
+    with LOCK:
+        if STATE or LOCAL_RESUME_STORE is not None:
+            raise ValueError("Local staging must be configured before transfers")
+        store=ResumeStore(root,TTL,QUOTA,MAX_TRANSFERS)
+        try:
+            STATE.update(store.restore())
+        except Exception:
+            store.close();raise
+        LOCAL_RESUME_STORE=store
+        _start_sweeper()
+
+def _journal(ref,t):
+    if LOCAL_RESUME_STORE is not None:
+        LOCAL_RESUME_STORE.save(ref,t)
+
 SHA = re.compile(r"[0-9a-f]{64}")
+def safe_tool_error(exc):
+    """Stable, sanitized diagnostics; never echo raw paths, row contents or credentials."""
+    message=str(exc).lower()
+    rules=(
+        (("unknown or expired transfer","unknown/expired","unknown transfer"),"TRANSFER_UNAVAILABLE","Transfer unavailable; re-stage original bytes and verify SHA-256.",False),
+        (("busy",),"WORKER_BUSY","A bounded worker is busy; retry the non-provider analysis when available.",True),
+        (("timed out","timeout"),"WORKER_TIMEOUT","Bounded worker timed out; reduce the fixture size.",False),
+        (("integrity failed","offset inconsistent","unexpected worker","unexpected reader"),"INTEGRITY_ERROR","File integrity or transfer state mismatch; release and re-stage.",False),
+        (("sha-256","sha256","digest","hash"),"INVALID_HASH","SHA-256 verification failed; inspect the original bytes and chunk boundaries.",False),
+        (("offset","replay"),"INVALID_OFFSET","Offset or replay was rejected; query the committed offset.",False),
+        (("verify transfer","verify file","verified","verify a synthetic"),"NOT_VERIFIED","A complete, verified transfer is required.",False),
+        (("scope","synthetic data only","synthetic fixtures","public staging"),"SCOPE_REJECTED","Data classification or scope is not permitted.",False),
+        (("quota","bounded transfer","limit","size","too large"),"LIMIT_EXCEEDED","Input, parser or resource limit exceeded; see file capabilities.",False),
+        (("numeric","non-finite","nonfinite","amount","malformed row","header"),"INVALID_NUMERIC_DATA","Invalid or incomplete numeric data; no trusted aggregate was produced.",False),
+        (("format","reader","parse","unsupported"),"PARSER_REJECTED","The format is unsupported, malformed or rejected by the bounded reader.",False),
+    )
+    for patterns,code,public,retryable in rules:
+        if any(p in message for p in patterns):
+            return {"error":public,"error_code":code,"retryable":retryable}
+    return {"error":"Invalid or unsupported request; inspect the operation and allowed parameters.",
+            "error_code":"REQUEST_REJECTED","retryable":False}
+
 def enabled():
     return os.getenv("CLOUD_V7_EXCHANGE") == "approved"
 
@@ -38,7 +81,10 @@ def public_staging_enabled():
 
 SWEEPER=None
 def _remove(ref,task):
-    task["path"].unlink(missing_ok=True)
+    if LOCAL_RESUME_STORE is not None:
+        LOCAL_RESUME_STORE.remove(ref)
+    else:
+        task["path"].unlink(missing_ok=True)
     if "audio_ref" in task:
         with cloud_files.LOCK:
             cloud_files.STATE.pop(task["audio_ref"],None)
@@ -76,14 +122,14 @@ def v7_status():
                 "public_nonconfidential_staging_enabled":public_staging_enabled(),
                 "max_chunk_bytes":CHUNK,"global_staging_quota_bytes":QUOTA,
                 "ttl_seconds":TTL,"raw_provider_dispatch":False,
-                "idempotent_chunk_replay":True,"resume_survives_process_restart":False,
-                "requires_browser_approval":True,"active_transfers":len(STATE)}
+                "idempotent_chunk_replay":True,"resume_survives_process_restart":LOCAL_RESUME_STORE is not None,
+                "requires_browser_approval":True,"active_transfers":len(STATE),"comparison_tolerance":"0","restart_recovery":("local synthetic journal within TTL; re-verify complete bytes" if LOCAL_RESUME_STORE else "re-stage original bytes after expiry or service restart")}
 
 def v7_self_test():
     """Pure synthetic arithmetic smoke test; no storage, API or network."""
     fixture={"amount":"300","vat":"45"}
     matched=reconcile(fixture,{"amount":"300.00","vat":"45.0"},fixture)["passed"]
-    detected=not reconcile({"amount":"299","vat":"45"},fixture,fixture)["passed"]
+    detected=not reconcile({"amount":"299.99","vat":"45"},fixture,fixture)["passed"]
     return {"passed":matched and detected,"matched_fixture":matched,
             "detected_mismatch":detected,"external_calls":0,"scope":"synthetic_in_process"}
 
@@ -103,10 +149,16 @@ def v7_upload_start(size, sha256, synthetic,public_data=False):
         if len(STATE) >= MAX_TRANSFERS or sum(t["size"] for t in STATE.values())+size > QUOTA:
             raise ValueError("Staging quota exceeded")
         ref=secrets.token_urlsafe(32)
-        path=Path(ROOT.name)/ref
+        if LOCAL_RESUME_STORE is not None and scope!="synthetic":raise ValueError("Synthetic local resume only")
+        path=LOCAL_RESUME_STORE.path(ref) if LOCAL_RESUME_STORE else Path(ROOT.name)/ref
         path.touch(mode=0o600,exist_ok=False)
         STATE[ref]={"path":path,"size":size,"sha":sha256,"offset":0,"verified":False,
                     "expiry":time.monotonic()+TTL,"scope":scope}
+        if LOCAL_RESUME_STORE is not None:
+            STATE[ref]["_prefix"]=hashlib.sha256()
+            try:_journal(ref,STATE[ref])
+            except (ValueError,OSError):
+                _remove(ref,STATE[ref]);raise
         _start_sweeper()
         return {"transfer_ref":ref,"offset":0,"max_chunk_bytes":CHUNK,"data_scope":scope}
 
@@ -130,8 +182,12 @@ def v7_upload_chunk(transfer_ref, offset, data_base64, sha256):
             if t["verified"]:
                 raise ValueError("Verified transfer cannot be changed")
             t["offset"]=append_chunk(t["path"],offset,raw,sha256,max_chunk=CHUNK)
+            if LOCAL_RESUME_STORE is not None:t["_prefix"].update(raw)
             replayed=False
         t["expiry"]=time.monotonic()+TTL
+        try:_journal(transfer_ref,t)
+        except (ValueError,OSError):
+            _remove(transfer_ref,t);raise
         return {"offset":t["offset"],"replayed":replayed}
 
 def v7_resume_transfer(transfer_ref):
@@ -161,6 +217,9 @@ def _reference(transfer_ref):
     t=_get(transfer_ref)
     if not t["verified"]:
         raise ValueError("Verify transfer first")
+    if not verify_transfer(t["path"],t["size"],t["sha"]):
+        t["verified"]=False
+        raise ValueError("Staging integrity failed")
     return csv_reference(t["path"],["amount","vat"])
 
 def v7_csv_reference(transfer_ref):
@@ -274,7 +333,7 @@ def _stream_worker(source, parser_format):
         command=[sys.executable,"-I",str(Path(__file__).with_name("v7_file_engine.py").resolve()),parser_format]
         r=subprocess.run(command,stdin=source,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=22,check=False)
         if r.returncode or len(r.stdout)>64*1024:
-            raise ValueError("Streaming analysis rejected or resource limit")
+            raise ValueError("Streaming parser rejected or resource limit")
         return json.loads(r.stdout)
     except (OSError,subprocess.TimeoutExpired):
         raise ValueError("Streaming analysis unavailable or timed out") from None
@@ -295,7 +354,7 @@ def v7_analyze_file(transfer_ref,format):
         t=_get(transfer_ref)
         if sys.platform=="win32" and t["scope"]!="synthetic":
             raise ValueError("Windows worker accepts only synthetic fixtures")
-        stream_mode=parser_format in STREAM_FORMATS and t["size"]>caps["max_analysis_bytes"]
+        stream_mode=parser_format in STREAM_FORMATS
         limit=caps["max_streaming_analysis_bytes"] if stream_mode else caps["max_analysis_bytes"]
         if not t["verified"] or not 0<t["size"]<=limit:
             raise ValueError("Verify file and check parser limit")
@@ -358,15 +417,44 @@ def v7_release_transfer(transfer_ref):
         _remove(transfer_ref,t)
         return {"released":True}
 
+def v7_download_chunk(transfer_ref, offset=0, length=None):
+    """Verified synthetic bytes only, never public files or provider credentials."""
+    length=CHUNK if length is None else length
+    if type(offset) is not int or type(length) is not int or offset<0 or not 0<length<=CHUNK:
+        raise ValueError("Invalid offset or download limit")
+    with LOCK:
+        t=_get(transfer_ref)
+        if not t["verified"] or t["scope"]!="synthetic":raise ValueError("Verified synthetic scope required")
+        if offset>t["size"] or t["path"].stat().st_size!=t["size"]:raise ValueError("Offset or staging integrity failed")
+        with t["path"].open("rb") as f:
+            f.seek(offset);data=f.read(length)
+        return {"offset":offset,"bytes":len(data),"data_base64":base64.b64encode(data).decode(),
+                "chunk_sha256":hashlib.sha256(data).hexdigest(),"file_size":t["size"],"file_sha256":t["sha"],
+                "complete":offset+len(data)>=t["size"]}
+
+def stage_synthetic_bytes(raw):
+    """Generate an ephemeral verified artifact from trusted synthetic report data."""
+    digest=hashlib.sha256(raw).hexdigest()
+    ref=v7_upload_start(len(raw),digest,True)["transfer_ref"]
+    try:
+        for off in range(0,len(raw),CHUNK):
+            part=raw[off:off+CHUNK]
+            v7_upload_chunk(ref,off,base64.b64encode(part).decode(),hashlib.sha256(part).hexdigest())
+        if not v7_verify_transfer(ref)["verified"]:raise ValueError("Report staging integrity failed")
+        return {"transfer_ref":ref,"bytes":len(raw),"sha256":digest}
+    except Exception:
+        v7_release_transfer(ref)
+        raise
+
 CALLS={f.__name__:f for f in (v7_status,v7_self_test,v7_upload_start,v7_upload_chunk,v7_resume_transfer,
-    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_audio_result,v7_release_transfer)}
+    v7_verify_transfer,v7_csv_reference,v7_triple_verification,v7_file_capabilities,v7_analyze_file,v7_audio_result,v7_release_transfer,v7_download_chunk)}
 S={"type":"string"}; I={"type":"integer"}; B={"type":"boolean"}
 REF={"transfer_ref":S}
 TOTALS={"type":"object","properties":{"amount":S,"vat":S},"required":["amount","vat"],"additionalProperties":False}
 def schema(name,description,props):
     return {"name":name,"description":description,"inputSchema":{"type":"object",
         "properties":props,"required":list(props),"additionalProperties":False},
-        "annotations":{"readOnlyHint":name in {"v7_status","v7_self_test","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result"},
+        "annotations":{"readOnlyHint":name in {"v7_status","v7_self_test","v7_resume_transfer","v7_csv_reference","v7_triple_verification","v7_file_capabilities","v7_audio_result","v7_download_chunk"},
                        "destructiveHint":name=="v7_release_transfer"}}
 TOOLS=[
     schema("v7_status","Private V7 staging status and approved data scope.",{}),
@@ -381,8 +469,11 @@ TOOLS=[
     schema("v7_analyze_file","Analyze verified staged permitted bytes in a bounded worker; no external provider calls.",{**REF,"format":S}),
     schema("v7_audio_result","Poll staged asynchronous synthetic audio job; no remote provider.",REF),
     schema("v7_release_transfer","Delete temporary staged data.",REF),
+    schema("v7_download_chunk","Read verified synthetic staged bytes in SHA-256 checked chunks; no provider call.",{**REF,"offset":I,"length":I}),
 ]
 
 # Public attestation is optional for backward-compatible synthetic uploads.
 for tool in TOOLS:
     if tool["name"]=="v7_upload_start":tool["inputSchema"]["required"]=["size","sha256","synthetic"]
+    if tool["name"]=="v7_download_chunk":tool["inputSchema"]["required"]=["transfer_ref"]
+

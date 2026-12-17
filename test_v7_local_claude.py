@@ -157,7 +157,7 @@ class LocalClaudeTests(unittest.TestCase):
             return Done(json.dumps({"result": '{"amount": "1", "vat": "2"}', "is_error": False}).encode())
 
         env = {"ANTHROPIC_API_KEY": "x", "CONTROL_PLANE_API_KEY": "x", "CLOUD_CLAUDE_LIVE": "approved", "CLAUDECODE": "1", "PATH": "p"}
-        with patch.object(lc.subprocess, "run", fake_run), patch.object(lc.Path, "is_file", return_value=True), patch.dict("os.environ", env):
+        with patch.object(lc.subprocess, "run", fake_run), patch.object(lc, "cli_path", return_value=lc.Path("synthetic-claude")), patch.object(lc.Path, "is_file", return_value=True), patch.dict("os.environ", env):
             self.assertEqual(lc.run_claude("hello"), '{"amount": "1", "vat": "2"}')
         cmd, kw = calls[1]
         self.assertEqual(cmd[1:], lc.FLAGS)
@@ -169,7 +169,7 @@ class LocalClaudeTests(unittest.TestCase):
 
         def signed_out(cmd, **kw):
             return Done(json.dumps({"loggedIn": False, "authMethod": "none"}).encode())
-        with patch.object(lc.subprocess, "run", signed_out), patch.object(lc.Path, "is_file", return_value=True):
+        with patch.object(lc.subprocess, "run", signed_out), patch.object(lc, "cli_path", return_value=lc.Path("synthetic-claude")), patch.object(lc.Path, "is_file", return_value=True):
             with self.assertRaisesRegex(ValueError, "claude auth login"):
                 lc.run_claude("hello")
 
@@ -286,3 +286,4 @@ class LocalClaudeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

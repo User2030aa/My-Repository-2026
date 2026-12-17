@@ -56,7 +56,7 @@ def capabilities():
             "limitations":[("OCR English/Arabic, first image frame and up to two scanned PDF pages; first 10 seconds for audio and video; no full semantic video analysis" if media_enabled() else "No OCR, visual interpretation, audio transcription, or video analysis"),
               "Async speech (if independently approved): one worker, up to 30 seconds decoded audio, longer files explicitly truncated; poll file_analysis_result. No unlimited transcription.",
               "No password-protected documents, macros, embedded objects, executables, archives, legacy DOC/PPT",
-              "Office formulas are not executed; cached values only",
+              "Office formulas are not executed; cached values only; typed Excel numbers normalized to 15 significant digits. Incomplete numeric columns do not emit sums.",
               "Text output capped; no reading external links or Windows paths",
               "Do not upload patient or employee records, confidential business data, or any personal data; public files require explicit attestation and are never sent to Claude"]}
 
@@ -77,21 +77,10 @@ def doc_text(root):
     return "\n".join(" ".join((t.text or "") for t in e.iter() if lname(t.tag) in ("t","span")) or "".join(e.itertext()) for e in root.iter() if lname(e.tag) in ("p","h"))
 
 def table_summary(rows):
-    counts=[]; total=[]; nonempty=[]; n=0; width=0; seen=0; first=[]
-    for row in rows:
-        row=list(row)
-        n+=1; width=max(width,len(row));seen+=len(row)
-        if seen>MAX_CELLS or n>2000 or width>256: raise ValueError("table size")
-        if n==1:first=[clean_text(x)[:100] for x in row][:30]
-        while len(counts)<len(row):counts.append(0);total.append(Decimal(0));nonempty.append(0)
-        for i,value in enumerate(row):
-            x=str(value).strip() if value is not None else ""
-            if not x: continue
-            nonempty[i]+=1
-            if not re.fullmatch(r"[+-]?[0-9]{1,14}(?:\.[0-9]{1,8})?",x):continue
-            counts[i]+=1;total[i]+=Decimal(x)
-    return {"rows":n,"columns":width,"first_row":first,
-            "numeric_columns":[{"column":i+1,"numeric_count":counts[i],"nonempty":nonempty[i],"sum":str(total[i])} for i in range(len(counts)) if counts[i]][:30]}
+    from v7_file_engine import table_summary as shared
+    # Excel/office tables use a bounded reader even when cells are sparse.
+    return shared(rows,header=None,max_rows=2000,max_cells=MAX_CELLS,max_columns=256)
+
 
 def archive(raw):
     z=zipfile.ZipFile(io.BytesIO(raw))
@@ -138,8 +127,15 @@ def office(raw,ext):
                         while len(values)<col: values.append(None)
                         v=next((e.text for e in cell if lname(e.tag)=="v"),None)
                         if any(lname(e.tag)=="f" for e in cell):formulas+=1
-                        if cell.attrib.get("t")=="s" and v is not None:v=ss[int(v)]
-                        elif cell.attrib.get("t")=="inlineStr":v="".join(e.text or "" for e in cell.iter() if lname(e.tag)=="t")
+                        kind=cell.attrib.get("t","n")
+                        if kind=="s" and v is not None:v=ss[int(v)]
+                        elif kind=="inlineStr":v="".join(e.text or "" for e in cell.iter() if lname(e.tag)=="t")
+                        elif kind=="n" and v is not None:
+                            from v7_file_engine import excel_number
+                            # Reject unsupported numeric cell values rather than silently discarding them.
+                            v=excel_number(v)
+                        elif kind in {"b","e"} and v is not None:
+                            v="[non-numeric cell]"
                         values[col-1]=v
                     data.append(values)
                 sheets.append({"sheet":len(sheets)+1,"formulas_not_executed":formulas,**table_summary(data)})
@@ -165,7 +161,9 @@ def office(raw,ext):
 def analyze(ext,raw):
     if ext not in formats() or not 0<len(raw)<=upload_limit():raise ValueError("size or format")
     if ext in ("csv","tsv"):
-        s=raw.decode("utf-8-sig");result=table_summary(csv.reader(io.StringIO(s),delimiter="\t" if ext=="tsv" else ",",strict=True))
+        s=raw.decode("utf-8-sig")
+        from v7_file_engine import table_summary as shared
+        result=shared(csv.reader(io.StringIO(s),delimiter="\t" if ext=="tsv" else ",",strict=True),header=True,rectangular=True)
     elif ext in ("txt","md"):
         s=raw.decode("utf-8-sig");result=text_summary(s)
     elif ext=="json":
@@ -189,7 +187,10 @@ def analyze(ext,raw):
             for idx in range(wb.nsheets):
                 sh=wb.sheet_by_index(idx)
                 if sh.nrows*sh.ncols>MAX_CELLS:raise ValueError("cells")
-                result["sheets"].append({"sheet":idx+1,**table_summary(sh.row_values(n) for n in range(sh.nrows))})
+                from v7_file_engine import excel_number
+                def cells(n):
+                    return [excel_number(c.value) if c.ctype==xlrd.XL_CELL_NUMBER else c.value for c in sh.row(n)]
+                result["sheets"].append({"sheet":idx+1,**table_summary(cells(n) for n in range(sh.nrows))})
         finally:wb.release_resources()
     elif ext=="pdf":
         from pypdf import PdfReader
@@ -401,3 +402,4 @@ if __name__=="__main__":
         data=sys.stdin.buffer.read(upload_limit()+1)
         print(json.dumps(analyze(sys.argv[1],data),ensure_ascii=False,allow_nan=False))
     except Exception:sys.exit(2)
+

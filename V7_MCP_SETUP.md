@@ -37,3 +37,18 @@ From the repository root:
 
 The development test run passed 50 tests using Python 3.12 and synthetic fixtures.
 The staged MCP path tested 23 native baseline formats and 19 text-only aliases, and a 2,240,000-byte chunked transfer (staging succeeds; the baseline 1 MiB parser limit still applies). The staged media path additionally decoded WAV, MP3, M4A, AAC, FLAC, OGG, MP4, MOV and WEBM (silence and generated video); eight new native extensions plus the baseline WAV. Async job binding was tested with a mock. OCR and real speech transcription require missing model assets/dependencies and were not verified; native Windows worker remains untested. The branch incorporates the latest main provider response limits, empty-text failures and partial-response handling. Existing provider tests mock external responses; no live Claude request was made.
+
+
+
+## Preview 7 reliability
+
+Both V7 runtimes use streaming CSV/TSV and text regardless of file size, with the
+existing 32 MiB/2 million-cell/64-column bounds. Numeric columns with invalid or
+missing cells return no sum and explicit counts; typed Excel numeric cells normalize
+to the spreadsheet's 15 significant-digit precision. Exact comparison defaults to
+zero tolerance. A live approved synthetic aggregate review returns a SHA-256-verified
+ephemeral JSON report downloadable in chunks via `v7_download_chunk`. Public data
+cannot enter this download or provider path. The existing provider approval and
+synthetic-only policies are unchanged. Free cloud filesystem restarts still require
+re-staging original bytes; the owner can opt into bounded synthetic-only restart
+journaling on the standalone local runtime. See V7_LOCAL_SETUP.md.
