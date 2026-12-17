@@ -1,0 +1,43 @@
+name: Linux full test suite
+# Runs all repository unit tests on Linux, the platform Render uses.
+# Synthetic data only: no secrets, no Render access, no Claude API calls.
+on:
+  push:
+    branches: [ci-linux-tests]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  all-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CLOUD_FILE_PREVIEW: disabled
+      CLOUD_MEDIA_PREVIEW: disabled
+      CLOUD_CLAUDE_LIVE: ''
+      ANTHROPIC_API_KEY: ''
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install pinned dependencies (same command as the Render media build)
+        run: |
+          python -m pip install --only-binary=:all: -r requirements-media.txt
+      - name: Download model assets with fixed SHA-256 checks
+        run: python prepare_media_assets.py
+      - name: Run all unit tests
+        run: |
+          python -m unittest discover -v -p "test_*.py" 2>&1 | tee test_results_linux.log
+          exit ${PIPESTATUS[0]}
+        shell: bash
+      - name: Keep the full log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: test-results-linux
+          path: test_results_linux.log
