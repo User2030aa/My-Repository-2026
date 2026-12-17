@@ -320,6 +320,23 @@ def v7_confirm_review(report_ref,preview_sha256):
         result["verification"]=v7.reconcile(review["chatgpt"],claude,review["reference"])
         result["model_result_provenance"]={"chatgpt":"caller_supplied","claude":"approved_provider_response"}
         result["file_sha256"]=review["file_sha256"]
+        # A valid approved provider response produces an ephemeral, retrievable JSON report.
+        # Cache by response digest to prevent repeated result calls allocating duplicates.
+        report_bytes=json.dumps({"kind":"synthetic_v7_verified_review",
+            "verification":result["verification"],"model_result_provenance":result["model_result_provenance"],
+            "file_sha256":result["file_sha256"]},sort_keys=True,indent=2).encode()
+        report_sha=hashlib.sha256(report_bytes).hexdigest()
+        artifact=task.get("v7_artifact")
+        if artifact and artifact.get("sha256")==report_sha:
+            try:
+                if v7.v7_resume_transfer(artifact["transfer_ref"])["verified"]:
+                    result["report"]=artifact
+                    return result
+            except ValueError:pass
+        try:
+            result["report"]=task["v7_artifact"]=v7.stage_synthetic_bytes(report_bytes)
+        except (ValueError,OSError):
+            result["report"]={"error_code":"REPORT_STAGING_UNAVAILABLE"}
         return result
 
 V7_REVIEW_CALLS={"v7_prepare_review":v7_prepare_review,"v7_confirm_review":v7_confirm_review}
@@ -364,8 +381,8 @@ def rpc(message):
         args=p.get("arguments",{})
         if not isinstance(args,dict): raise ValueError()
         value=f(**args); bad=False
-    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError,OSError):
-        value={"error":"Invalid, expired, or unsupported synthetic request"};bad=True
+    except (KeyError,ValueError,TypeError,csv.Error,ArithmeticError,OSError) as exc:
+        value=v7.safe_tool_error(exc);bad=True
     return {"jsonrpc":"2.0","id":ident,"result":{"content":[{"type":"text","text":json.dumps(value)}],"isError":bad}}
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -393,3 +410,4 @@ def start(port=18765):
     server=ThreadingHTTPServer(("127.0.0.1",port),Handler)
     threading.Thread(target=server.serve_forever,daemon=True).start()
     return server
+

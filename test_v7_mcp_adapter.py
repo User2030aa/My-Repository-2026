@@ -109,6 +109,16 @@ class V7MCPTests(unittest.TestCase):
                 self.assertTrue(out["verification"]["passed"])
                 self.assertEqual(out["model_result_provenance"]["claude"],"approved_provider_response")
                 self.assertEqual(out["file_sha256"],sha(raw))
+                artifact=out["report"];report_ref=artifact["transfer_ref"]
+                try:
+                    bad,chunk=rpc("v7_download_chunk",transfer_ref=report_ref)
+                    self.assertFalse(bad,chunk)
+                    report_bytes=base64.b64decode(chunk["data_base64"])
+                    self.assertEqual(sha(report_bytes),artifact["sha256"])
+                    self.assertTrue(json.loads(report_bytes)["verification"]["passed"])
+                    again=rpc("v7_confirm_review",report_ref=report,preview_sha256=phash)[1]
+                    self.assertEqual(again["report"],artifact)
+                finally:rpc("v7_release_transfer",transfer_ref=report_ref)
                 with self.assertRaises(ValueError):
                     app.approve(report,task["csrf"],phash)
                 send.assert_called_once()
@@ -241,3 +251,4 @@ class V7MCPTests(unittest.TestCase):
 
 if __name__=="__main__":
     unittest.main()
+

@@ -128,7 +128,8 @@ class V7DeploymentGate(unittest.TestCase):
         modules = [
             "test_v7_file_engine", "test_v7_local", "test_v7_mcp_adapter",
             "test_v7_media", "test_v7_public_staging", "test_v7_release",
-            "test_v7_transfer", "test_v7_verification",
+            "test_v7_transfer", "test_v7_verification", "test_v7_hardening",
+            "test_v7_local_claude", "test_v7_local_files", "test_v7_installer",
         ]
         result = subprocess.run(
             [sys.executable, "-m", "unittest", "-v", *modules],
@@ -142,4 +143,5 @@ class V7DeploymentGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -47,11 +47,11 @@ MAX_CHATGPT_ANALYSIS = 4000
 MAX_OPEN = 4
 TIMEOUT = 120
 APPROVAL_PORT = 18767
-FLAGS = ["-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"]
+FLAGS = ["-p", "--safe-mode", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence", "--output-format", "json"]
 SCRUB = re.compile(r"^(CONTROL_PLANE_|OPENAI_|TUNNEL_CLIENT_|MCP_|ANTHROPIC_|CLAUDE_CODE_USE_|CLAUDE_CODE_OAUTH_TOKEN|CODEX_API_KEY|CLAUDECODE$|CLOUD_)", re.I)
 REF = re.compile(r"[A-Za-z0-9_-]{32}\Z")
 COLUMN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9 _.\-]{0,63}\Z")
-TOTAL = re.compile(r"-?[0-9]{1,18}(?:\.[0-9]{1,6})?\Z")
+TOTAL = re.compile(r"-?[0-9]{1,37}(?:\.[0-9]{1,36})?\Z")
 LOCK = threading.RLock()
 RUN_LOCK = threading.Lock()  # one Claude Code process at a time
 STATE = {}
@@ -73,32 +73,91 @@ def _clean_env():
     return env
 
 
+class ClaudeFailure(ValueError):
+    """Only sanitized diagnostics may leave the local host."""
+    def __init__(self, code, message, attempted=False):
+        super().__init__(message)
+        self.code=code
+        self.attempted=attempted
+
+def _classify_cli_failure(raw, attempted):
+    # The raw provider stderr/stdout may contain private or synthetic content.
+    # Inspect locally and return only fixed categories, never echo it.
+    text=raw[:65536].lower()
+    rules=(
+        (("unknown option","unknown argument","unrecognized option","invalid option"),"CLI_FLAGS_UNSUPPORTED","Installed Claude Code does not support required safety flags; update it before requesting a new approval."),
+        (("not authenticated","not logged in","authentication","oauth","unauthorized","401"),"CLI_AUTH_REQUIRED","Claude Code authentication failed; sign in on the owner computer."),
+        (("rate limit","429","too many requests"),"CLI_RATE_LIMIT","Claude Code reported a rate limit; do not automatically retry."),
+        (("credit","quota","usage limit","billing","subscription","payment"),"CLI_QUOTA","Claude Code reported a usage, subscription or credit restriction; no automatic retry."),
+        (("403","model not available","permission denied","forbidden"),"CLI_ACCESS_DENIED","Claude Code reported model/account access denied; check the account or model."),
+        (("connection","network","tls","certificate","enotfound","econnreset","proxy"),"CLI_NETWORK","Claude Code reported a connection or TLS error; check local network and proxy settings."),
+    )
+    for patterns,code,message in rules:
+        if any(x in text for x in patterns):
+            return ClaudeFailure(code,message,attempted)
+    return ClaudeFailure("CLI_FAILED","Claude Code returned an unclassified error; run local diagnostics before a new owner-approved review.",attempted)
+
+def _read_process_text(done):
+    def as_text(value):
+        if isinstance(value,bytes):return value[:65536].decode("utf-8","replace")
+        return str(value or "")[:65536]
+    return as_text(getattr(done,"stdout",b""))+"\n"+as_text(getattr(done,"stderr",b""))
+
+def diagnose_claude():
+    """Owner-side, no prompt, no model request, no credentials or provider text."""
+    try:
+        cli=cli_path()
+        if not cli.is_file():
+            return {"ready":False,"code":"CLI_NOT_INSTALLED","provider_attempted":False}
+        opts=dict(env=_clean_env(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,stdin=subprocess.DEVNULL,check=False,timeout=15)
+        with tempfile.TemporaryDirectory(prefix="ask-claude-v7-diagnostic-") as work:
+            opts["cwd"]=work
+            version=subprocess.run([str(cli),"--version"],**opts)
+            help_result=subprocess.run([str(cli),"--help"],**opts)
+            auth=subprocess.run([str(cli),"auth","status","--json"],**opts)
+        raw_version=_read_process_text(version)
+        version_match=re.search(r"\b[0-9]+\.[0-9]+\.[0-9]+\b",raw_version)
+        flags_ok=all(flag in _read_process_text(help_result) for flag in FLAGS if flag.startswith("--"))
+        try:status=json.loads(auth.stdout)
+        except (ValueError,TypeError):status={}
+        auth_ok=isinstance(status,dict) and status.get("loggedIn") is True and status.get("authMethod")=="claude.ai"
+        ready=bool(version.returncode==0 and help_result.returncode==0 and flags_ok and auth_ok and auth.returncode==0)
+        return {"ready":ready,"version":version_match.group() if version_match else None,
+                "required_safety_flags_present":flags_ok,"subscription_login_confirmed":auth_ok,
+                "code":"READY" if ready else "CLI_PREFLIGHT_FAILED","provider_attempted":False}
+    except (ValueError,OSError,subprocess.TimeoutExpired):
+        return {"ready":False,"code":"CLI_PREFLIGHT_FAILED","provider_attempted":False}
+
 def run_claude(prompt):
-    """Run Claude Code once. Returns the reply text or raises ValueError."""
+    """Run one owner-approved Claude Code prompt. No automatic provider retry."""
     cli = cli_path()
     if not cli.is_file():
-        raise ValueError("Claude Code is not installed for this user")
+        raise ClaudeFailure("CLI_NOT_INSTALLED","Claude Code is not installed for this user")
     work = tempfile.mkdtemp(prefix="ask-claude-v7-review-")
+    attempted=False
     try:
-        opts = dict(cwd=work, env=_clean_env(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+        opts = dict(cwd=work, env=_clean_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         auth = subprocess.run([str(cli), "auth", "status", "--json"], timeout=15, stdin=subprocess.DEVNULL, **opts)
         try:
             status = json.loads(auth.stdout)
-        except ValueError:
-            raise ValueError("Claude Code sign-in status unreadable") from None
-        if not status.get("loggedIn") or status.get("authMethod") != "claude.ai":
-            raise ValueError("Sign in to Claude Code with claude auth login")
+        except (ValueError,TypeError):
+            raise ClaudeFailure("CLI_AUTH_STATUS_INVALID","Claude Code sign-in status unreadable") from None
+        if auth.returncode or not isinstance(status,dict) or not status.get("loggedIn") or status.get("authMethod") != "claude.ai":
+            raise ClaudeFailure("CLI_AUTH_REQUIRED","Sign in to Claude Code with claude auth login")
+        attempted=True
         done = subprocess.run([str(cli), *FLAGS], input=prompt.encode(), timeout=TIMEOUT, **opts)
         try:
             msg = json.loads(done.stdout)
-        except ValueError:
-            raise ValueError("No valid reply from Claude Code") from None
-        reply = msg.get("result")
-        if done.returncode != 0 or msg.get("is_error") or not isinstance(reply, str) or not reply.strip():
-            raise ValueError("Claude Code returned an error")
+        except (ValueError,TypeError):
+            raise _classify_cli_failure(_read_process_text(done),attempted) from None
+        reply = msg.get("result") if isinstance(msg,dict) else None
+        if done.returncode != 0 or not isinstance(msg,dict) or msg.get("is_error") or not isinstance(reply, str) or not reply.strip():
+            raise _classify_cli_failure(_read_process_text(done),attempted)
         return reply
     except subprocess.TimeoutExpired:
-        raise ValueError("Claude Code timed out") from None
+        raise ClaudeFailure("CLI_TIMEOUT","Claude Code timed out; no automatic retry.",attempted) from None
+    except OSError:
+        raise ClaudeFailure("CLI_START_FAILED","Could not start Claude Code on this computer.",False) from None
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -260,6 +319,9 @@ def v7_local_claude_file(transfer_ref, format, question=None, chatgpt_analysis=N
         raise ValueError(f"chatgpt_analysis: up to {MAX_CHATGPT_ANALYSIS} characters")
     read = v7_local_files.local_analyze(transfer_ref, format)
     reference = read["facts"]
+    analysis=read.get("analysis",{})
+    tables=[analysis,*analysis.get("sheets",[])]
+    numeric_incomplete=any(t.get("incomplete_numeric_columns") for t in tables)
     reader = json.dumps(read.get("analysis", {}), ensure_ascii=False, indent=1, default=str)
     if len(reader) > MAX_READER_JSON:
         reader = reader[:MAX_READER_JSON] + "\n... (reader output cut at 12000 characters)"
@@ -274,7 +336,7 @@ def v7_local_claude_file(transfer_ref, format, question=None, chatgpt_analysis=N
                      "ChatGPT analysis:\n" + chatgpt_analysis.strip())
     parts.append("Answer in plain text. Then end your reply with one JSON object on its own line:\n"
                  '{"facts": ' + shape + ', "agree": ["..."], "disagree": ["..."]}\n'
-                 + ("Fill facts with these numbers, as decimal strings, from the reader output." if reference
+                 + ("Independently verify the requested facts from available rows or data. Use decimal strings; if a fact cannot be independently calculated, explain the limitation in the analysis and distinguish it from a reader-reported value." if reference
                     else 'There are no facts to report for this file; use "facts": {}.')
                  + " Leave agree and disagree empty when there is no ChatGPT analysis.")
     parts.append("Reader output:\n" + reader)
@@ -285,7 +347,7 @@ def v7_local_claude_file(transfer_ref, format, question=None, chatgpt_analysis=N
     summary = f"Analyse {read['requested_format']} file ({read['bytes']} bytes)" + (": " + task[:120] if question else "")
     return _stage("file", prompt, summary, columns=list(reference), reference=reference,
                   file_info={"format": read["requested_format"], "bytes": read["bytes"], "sha256": read["sha256"]},
-                  exchanged=bool(chatgpt_analysis and chatgpt_analysis.strip()))
+                  exchanged=bool(chatgpt_analysis and chatgpt_analysis.strip()),numeric_incomplete=numeric_incomplete)
 
 
 def _report(task, result):
@@ -322,8 +384,15 @@ def _execute(ref):
         else:
             result = reply.strip()[:MAX_ANSWER]
         update = {"status": "done", "result": result}
+    except ClaudeFailure as exc:
+        update={"status":"error","error":str(exc),"error_code":exc.code,"provider_attempted":exc.attempted}
     except ValueError as exc:
-        update = {"status": "error", "error": str(exc)}
+        if "sign in to claude code" in str(exc).lower():
+            update={"status":"error","error":"Sign in to Claude Code with claude auth login","error_code":"CLI_AUTH_REQUIRED","provider_attempted":False}
+        else:
+            update={"status":"error","error":"Claude reply did not meet the required schema or review failed.","error_code":"REPLY_UNVERIFIED","provider_attempted":True}
+    except Exception:
+        update={"status":"error","error":"Local review failed; inspect owner-side diagnostics.","error_code":"LOCAL_REVIEW_FAILED","provider_attempted":None}
     with LOCK:
         if ref in STATE:
             STATE[ref].update(update, expiry=time.monotonic() + TTL)
@@ -357,15 +426,19 @@ def v7_local_claude_result(review_ref, preview_sha256, chatgpt=None):
         status, kind = task["status"], task["kind"]
         base = {"review_ref": review_ref, "kind": kind, "status": status}
         if status in {"pending", "running", "rejected"}:
-            return {**base, "external_sent": status == "running"}
+            return {**base, "external_sent": None if status=="running" else False,"provider_attempted":None if status=="running" else False}
         if status == "error":
-            return {**base, "external_sent": True, "error": task["error"]}
+            return {**base, "external_sent": False if task.get("provider_attempted") is False else None, "provider_attempted":task.get("provider_attempted"), "error": task["error"],"error_code":task.get("error_code","LOCAL_REVIEW_FAILED")}
         result, columns, reference = task["result"], task.get("columns"), task.get("reference")
     provenance = {"claude": "claude_code_local_owner_approved"}
     if kind == "ask":
         return {**base, "external_sent": True, "answer": result, "model_result_provenance": provenance}
     if kind == "file":
-        return _file_result(base, result, reference, chatgpt, provenance)
+        out=_file_result(base,result,reference,chatgpt,provenance)
+        if task.get("numeric_incomplete"):
+            out.update(passed=False,verification_status="incomplete_numeric_data",
+                       note="Reader identified incomplete numeric columns; no financial acceptance.")
+        return out
     if chatgpt is None:
         return {**base, "external_sent": True, "claude": result, "reference": reference,
                 "model_result_provenance": provenance, "note": "Pass chatgpt totals to compare all three."}
@@ -385,12 +458,12 @@ def _file_result(base, result, reference, chatgpt, provenance):
         for row in check["rows"].values():
             for key in ("chatgpt", "chatgpt_delta"):
                 row.pop(key, None)
-        return {**out, **check, "note": "Pass chatgpt facts (any subset of the keys in rows) to compare all three."}
+        return {**out, **check, "comparison_scope":"claude_vs_reader_only","all_three_checked":False,"note": "Pass chatgpt facts (any subset of the keys in rows) to compare all three."}
     if not isinstance(chatgpt, dict) or not chatgpt or not set(chatgpt) <= set(reference):
         raise ValueError("chatgpt facts must use keys from: " + ", ".join(reference))
     keys = [k for k in reference if k in chatgpt]
     check = reconcile(check_totals(chatgpt, keys), {k: claude[k] for k in keys}, {k: reference[k] for k in keys})
-    out.update(check, model_result_provenance={"chatgpt": "caller_supplied", **provenance})
+    out.update(check, model_result_provenance={"chatgpt": "caller_supplied", **provenance},comparison_scope="selected_facts",all_three_checked=set(keys)==set(reference),compared_facts=len(keys),reference_facts=len(reference))
     return out
 
 
@@ -551,3 +624,4 @@ TOOLS = [
 CALLS = {"v7_local_claude_prepare": v7_local_claude_prepare, "v7_local_claude_ask": v7_local_claude_ask,
          "v7_local_claude_file": v7_local_claude_file,
          "v7_local_claude_result": v7_local_claude_result, "v7_local_claude_list": v7_local_claude_list}
+

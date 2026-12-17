@@ -10,10 +10,10 @@ import v7_mcp_adapter as v7
 import v7_local_claude
 import v7_local_files
 
-VERSION="7.0.0-local-preview.6"
+VERSION="7.0.0-local-preview.7"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
-LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
+LOCAL_TOOLS=copy.deepcopy([t for t in v7.TOOLS if t["name"]!="v7_download_chunk"])
 for tool in LOCAL_TOOLS:
     if tool['name']=='v7_upload_start':
         tool['inputSchema']['properties'].pop('public_data',None)
@@ -82,8 +82,8 @@ def rpc(message):
         else:
             value=available[name](**args)
         bad=False
-    except (ValueError,TypeError,KeyError,OSError,ArithmeticError,csv.Error):
-        value={"error":"Invalid or unsupported synthetic local request"};bad=True
+    except (ValueError,TypeError,KeyError,OSError,ArithmeticError,csv.Error) as exc:
+        value=v7.safe_tool_error(exc);bad=True
     return ok({"content":[{"type":"text","text":json.dumps(value)}],"isError":bad})
 
 class Handler(BaseHTTPRequestHandler):
@@ -131,15 +131,26 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port",type=int,default=18765)
     parser.add_argument("--self-test",action="store_true")
+    parser.add_argument("--offline-media",action="store_true",help="Enable bounded offline OCR, speech and frame preview when reviewed local dependencies/assets are present")
+    parser.add_argument("--resume-local",help="Opt-in owner-private synthetic staging directory; retain only up to the normal transfer TTL")
+    parser.add_argument("--diagnose-claude",action="store_true",help="Check installed CLI flags and subscription login; no model call")
     parser.add_argument("--local-claude",action="store_true",help="Allow owner-approved local Claude Code reviews")
     parser.add_argument("--approval-port",type=int,default=v7_local_claude.APPROVAL_PORT)
     parser.add_argument("--open-approval",action="store_true",help="Open each approval page in the default browser")
     parser.add_argument("--audit-log",help="Append review events (hashes, no content) to this JSON Lines file")
     args=parser.parse_args()
+    if args.diagnose_claude:
+        result=v7_local_claude.diagnose_claude()
+        print(json.dumps(result))
+        return 0 if result["ready"] else 1
     if args.self_test:
         result=v7.v7_self_test()
         print(json.dumps({"version":VERSION,**result}))
         return 0 if result["passed"] else 1
+    if args.offline_media:
+        os.environ["V7_LOCAL_OFFLINE_MEDIA"]="approved"
+    if args.resume_local:
+        v7.enable_local_resume(args.resume_local)
     # No API credentials are read or used. --local-claude uses the signed-in Claude Code CLI.
     if args.local_claude:
         enable_local_claude(args.approval_port,args.open_approval,args.audit_log)
@@ -151,3 +162,4 @@ def main():
     return 0
 if __name__=="__main__":
     raise SystemExit(main())
+
