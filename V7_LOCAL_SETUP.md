@@ -6,7 +6,7 @@ No raw user files or credentials are sent externally. Only synthetic fixtures ar
 
 ## Windows one-click install (from the trusted ZIP or repository)
 
-Extract the package and double-click Install-AskClaude7.cmd. Python 3.12 must already be available. The installer verifies the provided package hashes if present, copies only explicitly listed runtime files to %LOCALAPPDATA%\\AskClaude7\\7.0.0-local-preview.5, verifies copied bytes, runs the synthetic self-test, and starts the loopback MCP. It refuses to overwrite a changed existing installation and does not install a tunnel, configure credentials, request elevation, or modify firewall settings. Use Start-AskClaude7.cmd in the installed folder to start again. If the port is busy, stop only the new process or choose another port via install_v7_local.py --start --port PORT; do not stop the existing legacy integration.
+Extract the package and double-click Install-AskClaude7.cmd. Python 3.12 must already be available. The installer verifies the provided package hashes if present, copies only explicitly listed runtime files to %LOCALAPPDATA%\\AskClaude7\\7.0.0-local-preview.6, verifies copied bytes, runs the synthetic self-test, and starts the loopback MCP. It refuses to overwrite a changed existing installation and does not install a tunnel, configure credentials, request elevation, or modify firewall settings. Use Start-AskClaude7.cmd in the installed folder to start again. If the port is busy, stop only the new process or choose another port via install_v7_local.py --start --port PORT; do not stop the existing legacy integration.
 
 ## Windows (manual launch from a checked-out copy of this repository)
 
@@ -28,24 +28,48 @@ be verified before declaring connectivity.
 
 ## Scope
 
-Windows-native local preview.3 supports verified synthetic UTF-8 text, Markdown, CSV, TSV and source-text aliases using the same staged streaming worker up to 32 MiB. It uses bounded buffers, table limits, one worker at a time, and a 22-second parent timeout; POSIX OS memory/CPU limits are not available on Windows. No binary or compressed document, PDF, image, audio or video parser is exposed in the Windows route. Use Linux/WSL for the broader bounded parser set. See the Windows compatibility workflow for runner results; installing and registering on the user's Windows computer is a separate unverified step.
+Since preview.6 the local runtime reads verified synthetic files of almost any format,
+8 MiB at most. `v7_analyze_file(transfer_ref, format)` picks the reader from the format:
+
+| Formats | What the reader returns |
+|---|---|
+| txt, md, csv, tsv and source-text aliases | Streaming text and table summary, up to 32 MiB |
+| docx, xlsx, xlsm, pptx, odt, ods, odp | Text, paragraphs, slides, sheets, numeric column sums; formulas and macros are never run |
+| pdf | Text of text-based PDFs; encrypted PDFs are refused; no OCR |
+| json, xml | Structure and an excerpt; XML entities are refused |
+| png, jpg, webp, gif, bmp, tif | Size, frames and mean colour; no OCR |
+| wav, and with ffprobe installed: mp3, m4a, aac, ogg, opus, flac, wma, mp4, m4v, mov, webm, mkv, avi, wmv, 3gp | Duration, streams, codecs, picture size; nothing is transcribed or decoded |
+| zip | The entry list and sizes; nothing is extracted |
+| any other format | A generic profile: type signature, size, entropy and printable text |
+
+Each reader runs in a child Python process (`-I`) with a 25-second limit, one at a time.
+Every result has `facts`: flat numbers such as rows, pages, sums or duration.
+`v7_download_chunk(transfer_ref, offset, length)` reads a verified synthetic transfer back
+in base64 chunks of up to 64 KiB, so ChatGPT can download files made on this computer.
 
 The live Claude aggregate review and explicit approval flow remain on the separate
 private Render service. By default this local MCP has no provider dispatch tool.
 
-## Local Claude reviews (preview.5, off by default)
+## Local Claude reviews (preview.6, off by default)
 
-Start with `python v7_local.py --port 18765 --local-claude` to add four tools:
+Start with `python v7_local.py --port 18765 --local-claude` to add five tools:
 
 - `v7_local_claude_prepare(transfer_ref, columns)` stages a totals review of a verified
   synthetic CSV. `columns` lists 1 to 12 numeric columns and defaults to `amount`, `vat`.
 - `v7_local_claude_ask(transfer_ref, question)` stages one question about a verified
   synthetic UTF-8 text file, such as a CSV, TSV, Markdown or plain text file.
+- `v7_local_claude_file(transfer_ref, format, question, chatgpt_analysis)` stages a Claude
+  analysis of a verified synthetic file of any format above, 8 MiB at most. Claude sees
+  only the reader output, never the raw file. With `chatgpt_analysis`, Claude also says
+  where it agrees and disagrees with ChatGPT. Claude must report the reader's `facts`.
 - `v7_local_claude_result(review_ref, preview_sha256, chatgpt)` returns the status, then
-  Claude's answer, or for totals the ChatGPT, Claude and Python totals compared.
+  Claude's answer, or for totals the ChatGPT, Claude and Python totals compared. For a
+  file review it returns Claude's analysis, the agree and disagree points, the facts
+  compared (pass ChatGPT's facts as `chatgpt` to compare all three), and `report`: a
+  Markdown report staged as a transfer that ChatGPT downloads with `v7_download_chunk`.
 - `v7_local_claude_list()` lists open and recent reviews without their content.
 
-Files may be 16 KiB at most. Prepare and ask send nothing. They return `approval_url`.
+Totals and ask reviews take files of 16 KiB at most. Prepare, ask and file send nothing. They return `approval_url`.
 
 The approval pages listen on `127.0.0.1:18767`, a separate port the secure tunnel does
 not forward. Only the owner, on this computer, can open them. Each page shows the exact
@@ -68,7 +92,7 @@ API key. A totals reply counts only as one JSON object with exactly the requeste
 
 ## Local verification
 
-    python -m unittest -v test_v7_local
+    python -m unittest -v test_v7_local test_v7_local_claude test_v7_local_files
     python v7_local.py --self-test
 
 The local synthetic loopback test exercises discovery, blocked foreign Host/Origin,
