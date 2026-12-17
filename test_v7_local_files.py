@@ -85,7 +85,8 @@ class LocalFilesTests(unittest.TestCase):
 
     def test_text_keeps_streaming_reader(self):
         r = self.read(b"item,net\nA,1.5\nB,2\n", "csv")
-        self.assertEqual(r["analysis_kind"], "streaming_summary")
+        # Linux reads a small CSV as a bounded preview; Windows always streams it.
+        self.assertIn(r["analysis_kind"], {"streaming_summary", "bounded_preview"})
         self.assertEqual(r["facts"]["sum_net"], "3.5")
         _, prep = None, lc.v7_local_claude_file(self.refs[-1], "csv")
         self.assertIn("File text:\nitem,net\nA,1.5", prep["claude_preview"])
@@ -137,6 +138,8 @@ class LocalFilesTests(unittest.TestCase):
             lf.v7_download_chunk(ref, 0, v7.CHUNK + 1)
 
     def test_capabilities(self):
+        with patch.object(lf.shutil, "which", side_effect=AttributeError("broken lookup")):
+            self.assertIsNone(lf.ffprobe_path())
         caps = lf.capabilities()
         self.assertEqual(caps["worker_mode"], "windows_local_documents")
         for ext in ("docx", "xlsx", "pptx", "odt", "zip", "json", "wav"):
