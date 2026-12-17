@@ -56,8 +56,8 @@ class LocalTests(unittest.TestCase):
                 # Windows runner both parent and worker are actually Windows.
                 with patch.object(v7_local.v7.sys,"platform","win32"),patch.dict("os.environ",{"CLOUD_MEDIA_PREVIEW":"approved","ANTHROPIC_API_KEY":"test-only-not-a-secret"}):
                     caps=value("v7_file_capabilities")
-                    self.assertEqual(caps["worker_mode"],"windows_bounded_streaming")
-                    self.assertEqual(set(caps["native_formats"]),{"csv","tsv","txt","md"})
+                    self.assertEqual(caps["worker_mode"],"windows_local_documents")
+                    self.assertTrue({"docx","xlsx","pptx","odt","json","zip"}<=set(caps["native_formats"]))
                     self.assertFalse(caps["media_readiness"]["media_enabled"])
                     result=value("v7_analyze_file",transfer_ref=ref,format="csv")
                     self.assertEqual(result["analysis_kind"],"streaming_summary")

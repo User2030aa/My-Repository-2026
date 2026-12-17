@@ -8,8 +8,9 @@ import os
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import v7_mcp_adapter as v7
 import v7_local_claude
+import v7_local_files
 
-VERSION="7.0.0-local-preview.5"
+VERSION="7.0.0-local-preview.6"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
 LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
@@ -17,7 +18,15 @@ for tool in LOCAL_TOOLS:
     if tool['name']=='v7_upload_start':
         tool['inputSchema']['properties'].pop('public_data',None)
         tool['description']='Reserve temporary staging for synthetic data only.'
-LOCAL_CALLS=v7.CALLS
+    if tool['name']=='v7_analyze_file':
+        tool['description']=('Read a verified synthetic file on this computer: Word, Excel, PowerPoint, OpenDocument, PDF, '
+            'JSON, XML, CSV, text, images, audio/video metadata, zip listings, or a generic profile for any other '
+            'format. Returns the reader output and numeric facts; no external calls.')
+    if tool['name']=='v7_file_capabilities':
+        tool['description']='List the local file readers, formats and limits on this computer.'
+LOCAL_TOOLS+=v7_local_files.TOOLS
+# Local readers replace the Windows text-only worker; everything else is the shared adapter.
+LOCAL_CALLS={**v7.CALLS,**v7_local_files.CALLS}
 LOCAL_CLAUDE={"enabled":False}
 
 def enable_local_claude(approval_port=v7_local_claude.APPROVAL_PORT,open_browser=False,audit_log=None):
@@ -69,7 +78,7 @@ def rpc(message):
                    "live_provider_enabled":LOCAL_CLAUDE["enabled"],
                    "live_provider":"claude_code_local_owner_approved" if LOCAL_CLAUDE["enabled"] else None,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         elif name=="v7_file_capabilities":
-            value={**v7.v7_file_capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+            value={**v7_local_files.capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
         else:
             value=available[name](**args)
         bad=False
