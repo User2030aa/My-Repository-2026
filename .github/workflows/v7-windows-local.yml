@@ -8,6 +8,10 @@ on:
       - 'test_v8_*.py'
       - 'install_v7_local.py'
       - '*AskClaude7.cmd'
+      - '*AskClaude8.cmd'
+      - '*V8*.ps1'
+      - 'cloud_*.py'
+      - 'V8_RELEASE.md'
       - 'V7_LOCAL_SETUP.md'
       - '.github/workflows/v7-windows-local.yml'
   push:
@@ -19,6 +23,10 @@ on:
       - 'test_v8_*.py'
       - 'install_v7_local.py'
       - '*AskClaude7.cmd'
+      - '*AskClaude8.cmd'
+      - '*V8*.ps1'
+      - 'cloud_*.py'
+      - 'V8_RELEASE.md'
       - 'V7_LOCAL_SETUP.md'
       - '.github/workflows/v7-windows-local.yml'
   workflow_dispatch:

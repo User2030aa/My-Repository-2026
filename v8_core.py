@@ -124,7 +124,15 @@ class ReviewManager:
                 task=self.jobs[request_id]
                 if not secrets.compare_digest(task["identity"],identity):
                     raise ValueError("Review request id reused for different inputs")
-                return {**copy.deepcopy(task["preview"]),"replayed":True}
+                replay={**copy.deepcopy(task["preview"]),"replayed":True}
+                # Once a result has been observed, do not advertise an old approval
+                # link or reset dispatch status to pending on an idempotent replay.
+                if "observed" in task:
+                    replay.update(copy.deepcopy(task["observed"]))
+                    if replay["status"]!="pending":
+                        replay["approval_url"]=None
+                replay["expires_in"]=max(0,int(task["expires"]-time.monotonic()))
+                return replay
             if len(self.jobs)>=self.MAX: raise ValueError("Review quota exceeded")
             source=self.reader(transfer_ref)
             prompt=prepare_prompt(source["groups"])
@@ -154,6 +162,9 @@ class ReviewManager:
                       "status":state,"provider_automatic_retry":False,
                       "external_sent":raw.get("external_sent"),"provider_attempted":raw.get("provider_attempted"),
                       "file_sha256":p["file_sha256"],"chatgpt_commitment":p["chatgpt_commitment"]}
+                if state in ("done","completed"):
+                    base["provider_attempted"]=True
+                task["observed"]={k:base[k] for k in ("status","external_sent","provider_attempted")}
                 if state not in ("done","completed"):
                     base.update({k:raw[k] for k in ("error_code","error","retry_after_seconds") if k in raw})
                     base["report_status"]="not_available"
@@ -162,6 +173,7 @@ class ReviewManager:
                     model=self.normalize(raw.get("claude"))
                     check=self.reconcile(task["chatgpt"],model,task["reference"])
                 except (ValueError,TypeError,KeyError,ArithmeticError):
+                    task["observed"]["status"]="unverified"
                     return {**base,"status":"unverified","error_code":"REPLY_UNVERIFIED","report_status":"not_available"}
                 task["completed"]={**base,"status":"completed","verification":check,
                     "model_result_provenance":{"chatgpt":"caller_supplied_committed_before_approval",
@@ -169,6 +181,7 @@ class ReviewManager:
                     "input_kind":"synthetic_aggregate_buckets","all_three_checked":True,
                     "passed":check["passed"],"semantic_full_document_review":False}
             out=copy.deepcopy(task["completed"])
+            task["observed"]={k:out[k] for k in ("status","external_sent","provider_attempted")}
             report=task.get("report")
             if report:
                 try:
