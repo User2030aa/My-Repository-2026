@@ -3,7 +3,7 @@ name: Linux full test suite
 # Synthetic data only: no secrets, no Render access, no Claude API calls.
 on:
   push:
-    branches: [ci-linux-tests]
+    branches: [main, ci-linux-tests]
   pull_request:
     branches: [main]
   workflow_dispatch:

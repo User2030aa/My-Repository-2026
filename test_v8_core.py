@@ -90,6 +90,11 @@ class V8Tests(unittest.TestCase):
             self.assertTrue(final["passed"]);self.assertTrue(final["all_three_checked"])
             self.check_report(cloud,final)
             self.assertEqual(self.result(cloud,p)["report"],final["report"])
+            replay=self.prepare(cloud,"v8-cloud-001")
+            self.assertEqual(replay["status"],"completed")
+            self.assertIsNone(replay["approval_url"])
+            self.assertTrue(replay["external_sent"])
+            self.assertTrue(replay["provider_attempted"])
             send.assert_called_once()
     def test_local_blind_approved_once_and_disagreement(self):
         with patch.dict(local.LOCAL_CLAUDE,{"enabled":True}),patch.dict(lc.RUNNER,{"run":lambda prompt:json.dumps({"amount":"1000.01","vat":"150"})}),patch("urllib.request.urlopen") as send:
@@ -104,6 +109,10 @@ class V8Tests(unittest.TestCase):
             self.assertEqual(final["status"],"completed")
             self.assertFalse(final["passed"]);self.assertEqual(final["verification"]["rows"]["amount"]["claude_delta"],"0.01")
             self.check_report(local,final)
+            self.assertTrue(final["provider_attempted"])
+            replay=self.prepare(local,"v8-local-001")
+            self.assertEqual(replay["status"],"completed")
+            self.assertIsNone(replay["approval_url"])
             with self.assertRaises(ValueError):lc.approve(p["review_ref"],stored["csrf"],stored["sha"])
             send.assert_not_called()
     def test_provider_429_no_retry_and_no_false_delivery(self):
@@ -116,6 +125,10 @@ class V8Tests(unittest.TestCase):
             self.assertIsNone(r["external_sent"]);self.assertTrue(r["provider_attempted"])
             self.assertEqual(r["retry_after_seconds"],60);self.assertNotIn("secret marker",json.dumps(r))
             self.result(cloud,p);send.assert_called_once()
+            replay=self.prepare(cloud,"v8-cloud-429")
+            self.assertEqual(replay["status"],"failed")
+            self.assertIsNone(replay["approval_url"])
+            self.assertIsNone(replay["external_sent"])
     def test_wrong_hash_expired_and_restart_never_dispatch(self):
         with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
             p=self.prepare(cloud,"v8-cloud-expire")
