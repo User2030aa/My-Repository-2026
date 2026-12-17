@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import v7_mcp_adapter as v7
 import v7_local_claude
 
-VERSION="7.0.0-local-preview.4"
+VERSION="7.0.0-local-preview.5"
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
 LOCAL_TOOLS=copy.deepcopy(v7.TOOLS)
@@ -20,9 +20,9 @@ for tool in LOCAL_TOOLS:
 LOCAL_CALLS=v7.CALLS
 LOCAL_CLAUDE={"enabled":False}
 
-def enable_local_claude(approval_port=v7_local_claude.APPROVAL_PORT):
+def enable_local_claude(approval_port=v7_local_claude.APPROVAL_PORT,open_browser=False,audit_log=None):
     """Turn on owner-approved local Claude reviews and start the loopback approval page."""
-    server=v7_local_claude.start_approval_server(approval_port)
+    server=v7_local_claude.start_approval_server(approval_port,open_browser,audit_log)
     LOCAL_CLAUDE["enabled"]=True
     return server
 
@@ -124,6 +124,8 @@ def main():
     parser.add_argument("--self-test",action="store_true")
     parser.add_argument("--local-claude",action="store_true",help="Allow owner-approved local Claude Code reviews")
     parser.add_argument("--approval-port",type=int,default=v7_local_claude.APPROVAL_PORT)
+    parser.add_argument("--open-approval",action="store_true",help="Open each approval page in the default browser")
+    parser.add_argument("--audit-log",help="Append review events (hashes, no content) to this JSON Lines file")
     args=parser.parse_args()
     if args.self_test:
         result=v7.v7_self_test()
@@ -131,8 +133,8 @@ def main():
         return 0 if result["passed"] else 1
     # No API credentials are read or used. --local-claude uses the signed-in Claude Code CLI.
     if args.local_claude:
-        enable_local_claude(args.approval_port)
-        print(f"local Claude reviews on; approval page http://127.0.0.1:{v7_local_claude.PORT['value']}/review/<ref>",flush=True)
+        enable_local_claude(args.approval_port,args.open_approval,args.audit_log)
+        print(f"local Claude reviews on; reviews inbox http://127.0.0.1:{v7_local_claude.PORT['value']}/",flush=True)
     with make_server(args.port) as server:
         print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
         try:server.serve_forever()
