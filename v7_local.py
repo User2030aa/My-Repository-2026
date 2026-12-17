@@ -9,8 +9,9 @@ from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import v7_mcp_adapter as v7
 import v7_local_claude
 import v7_local_files
+import v8_core as v8
 
-VERSION="7.0.0-local-preview.7"
+VERSION=v8.LOCAL_VERSION
 MAX_BODY=150000
 # No cloud review, approval, provider, URL or arbitrary filesystem tools.
 LOCAL_TOOLS=copy.deepcopy([t for t in v7.TOOLS if t["name"]!="v7_download_chunk"])
@@ -35,11 +36,24 @@ def enable_local_claude(approval_port=v7_local_claude.APPROVAL_PORT,open_browser
     LOCAL_CLAUDE["enabled"]=True
     return server
 
+def _prepare_v8(prompt,source):
+    if not LOCAL_CLAUDE["enabled"]:raise ValueError("Local Claude reviews disabled")
+    return v7_local_claude._stage("totals",prompt,"V8 blind synthetic aggregates",
+        columns=["amount","vat"],reference=source["reference"])
+def _result_v8(ref,sha):
+    return v7_local_claude.v7_local_claude_result(ref,sha)
+V8_MANAGER=v8.ReviewManager("local",_prepare_v8,_result_v8,v7.review_inputs,v7.review_totals,v7.reconcile,v7.stage_synthetic_bytes,v7.v7_resume_transfer)
+def v8_status():
+    staging={**v7.v7_status(),"version":VERSION,"enabled":True,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+    return v8.contract("local",LOCAL_CLAUDE["enabled"],staging,v7_local_files.capabilities())
+V8_TOOLS=v8.review_tools(v7.schema,v7.REF,v7.TOTALS,v7.S,v7.I)
+V8_CALLS={"v8_status":v8_status,"v8_diagnostics":v8.diagnostics,"v8_prepare_review":V8_MANAGER.prepare,
+          "v8_review_result":V8_MANAGER.result,"v8_download_chunk":v7.v7_download_chunk}
 def tools():
-    return LOCAL_TOOLS+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
+    return LOCAL_TOOLS+V8_TOOLS+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
 
 def calls():
-    return {**LOCAL_CALLS,**(v7_local_claude.CALLS if LOCAL_CLAUDE["enabled"] else {})}
+    return {**LOCAL_CALLS,**V8_CALLS,**(v7_local_claude.CALLS if LOCAL_CLAUDE["enabled"] else {})}
 
 def rpc(message):
     if not isinstance(message,dict) or message.get("jsonrpc")!="2.0":
@@ -64,27 +78,23 @@ def rpc(message):
     if method=="ping": return ok({})
     if method=="tools/list": return ok({"tools":tools()})
     if method!="tools/call": return error(-32601,"Method not found")
-    try:
+    def invoke():
         name=params.get("name")
         args=params.get("arguments",{})
         available=calls()
-        if name not in available or not isinstance(args,dict):
+        if not isinstance(name,str) or name not in available or not isinstance(args,dict):
             raise ValueError("Unsupported local operation")
         if name=="v7_upload_start" and (args.get("synthetic") is not True or args.get("public_data",False) is not False):
             raise ValueError("Standalone runtime accepts synthetic data only")
         if name=="v7_status":
-            value={**v7.v7_status(),"version":VERSION,"enabled":True,
+            return {**v7.v7_status(),"version":VERSION,"enabled":True,
                    "transport":"loopback only; separate approved secure tunnel if configured",
                    "live_provider_enabled":LOCAL_CLAUDE["enabled"],
                    "live_provider":"claude_code_local_owner_approved" if LOCAL_CLAUDE["enabled"] else None,"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
-        elif name=="v7_file_capabilities":
-            value={**v7_local_files.capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
-        else:
-            value=available[name](**args)
-        bad=False
-    except (ValueError,TypeError,KeyError,OSError,ArithmeticError,csv.Error) as exc:
-        value=v7.safe_tool_error(exc);bad=True
-    return ok({"content":[{"type":"text","text":json.dumps(value)}],"isError":bad})
+        if name=="v7_file_capabilities":
+            return {**v7_local_files.capabilities(),"synthetic_only":True,"public_nonconfidential_staging_enabled":False}
+        return available[name](**args)
+    return ok(v8.tool_result(invoke,{},v7.safe_tool_error))
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self,*args): pass
@@ -100,7 +110,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path=="/mcp":
             self.send_response(405);self.send_header("Allow","POST");self.send_header("Content-Length","0");self.end_headers()
         elif self.path=="/healthz":
-            body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":LOCAL_CLAUDE["enabled"]}).encode()
+            body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":LOCAL_CLAUDE["enabled"],"runtime_instance":v8.BOOT,"contract":v8.CONTRACT}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
         else:self.send_error(404)
     def do_POST(self):
@@ -125,7 +135,7 @@ class Handler(BaseHTTPRequestHandler):
 def make_server(port=18765):
     if not isinstance(port,int) or not 0<=port<=65535:
         raise ValueError("Invalid port")
-    return ThreadingHTTPServer(("127.0.0.1",port),Handler)
+    return v8.ExclusiveLoopbackServer(("127.0.0.1",port),Handler)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
@@ -151,14 +161,21 @@ def main():
         os.environ["V7_LOCAL_OFFLINE_MEDIA"]="approved"
     if args.resume_local:
         v7.enable_local_resume(args.resume_local)
-    # No API credentials are read or used. --local-claude uses the signed-in Claude Code CLI.
-    if args.local_claude:
-        enable_local_claude(args.approval_port,args.open_approval,args.audit_log)
-        print(f"local Claude reviews on; reviews inbox http://127.0.0.1:{v7_local_claude.PORT['value']}/",flush=True)
-    with make_server(args.port) as server:
-        print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
-        try:server.serve_forever()
-        except KeyboardInterrupt:pass
+    # Acquire MCP port before starting approval server. Never supersede an existing listener.
+    approval=None
+    try:
+        with make_server(args.port) as server:
+            if args.local_claude:
+                approval=enable_local_claude(args.approval_port,args.open_approval,args.audit_log)
+                print(f"local Claude reviews on; reviews inbox http://127.0.0.1:{v7_local_claude.PORT['value']}/",flush=True)
+            print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
+            try:server.serve_forever()
+            except KeyboardInterrupt:pass
+    except OSError:
+        print(json.dumps({"status":"blocked","code":"LISTENER_UNAVAILABLE","message":"MCP or approval port in use or unavailable; no existing process was stopped."}),flush=True)
+        return 2
+    finally:
+        if approval is not None:approval.shutdown();approval.server_close()
     return 0
 if __name__=="__main__":
     raise SystemExit(main())

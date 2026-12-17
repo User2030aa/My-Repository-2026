@@ -49,13 +49,13 @@ class V7MCPTests(unittest.TestCase):
 
     def test_disabled(self):
         with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":""}):
-            names=[x["name"] for x in app.rpc({"method":"tools/list","id":1})["result"]["tools"]]
+            names=[x["name"] for x in app.rpc({"jsonrpc":"2.0","method":"tools/list","id":1})["result"]["tools"]]
             self.assertNotIn("v7_upload_start",names)
             self.assertTrue(rpc("v7_status")[0])
 
     def test_transfer_and_compare(self):
         with patch.dict(os.environ,{"CLOUD_V7_EXCHANGE":"approved"}):
-            names=[x["name"] for x in app.rpc({"method":"tools/list","id":1})["result"]["tools"]]
+            names=[x["name"] for x in app.rpc({"jsonrpc":"2.0","method":"tools/list","id":1})["result"]["tools"]]
             self.assertIn("v7_upload_start",names)
             raw=b"amount,vat\n100,15\n200,30\n"
             self.assertTrue(rpc("v7_upload_start",size=len(raw),sha256=sha(raw),synthetic=False)[0])

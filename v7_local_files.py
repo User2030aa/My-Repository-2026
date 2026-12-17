@@ -319,11 +319,17 @@ def facts(result):
         put(prefix + "rows", t.get("rows"))
         put(prefix + "columns", t.get("columns"))
         header = t.get("first_row") or []
+        used=set()
         for col in t.get("numeric_columns", [])[:12]:
             i = col["column"]
             name = str(header[i - 1]).strip() if i - 1 < len(header) and str(header[i - 1]).strip() else f"column_{i}"
             name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:40] or f"column_{i}"
-            if col.get("complete",True):put(f"{prefix}sum_{name}", col.get("sum"))
+            key=f"{prefix}sum_{name}"
+            if key in used:
+                key=f"{key}__col{i}"
+                while key in used:key+="_"
+            used.add(key)
+            if col.get("complete",True):put(key, col.get("sum"))
 
     for key in ("pages", "paragraphs", "slides", "words", "lines", "characters", "sheet_count", "width", "height",
                 "frames", "duration_seconds", "entries", "files", "uncompressed_bytes", "audio_streams", "video_streams",
