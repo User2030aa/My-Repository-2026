@@ -193,6 +193,11 @@ def main():
             if args.local_claude:
                 approval=enable_local_claude(args.approval_port,args.open_approval,args.audit_log)
                 print(f"local Claude reviews on; reviews inbox http://127.0.0.1:{v7_local_claude.PORT['value']}/",flush=True)
+                # The owner's own terminal is the one place the token can go without the
+                # MCP caller seeing it. Also written to the session file for a later browser.
+                print(f"open this once to approve from a browser: {v7_local_claude.session_unlock_url()}",flush=True)
+                if v7_local_claude.SESSION["path"]:
+                    print(f"also saved to {v7_local_claude.SESSION['path']}",flush=True)
             print(f"{VERSION} listening on http://127.0.0.1:{server.server_port}/mcp",flush=True)
             try:server.serve_forever()
             except KeyboardInterrupt:pass

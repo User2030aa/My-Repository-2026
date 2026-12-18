@@ -122,3 +122,51 @@ the two runtimes agree, and it is the figure the contract publishes.
 same gate. Gating only the `v8_*` names would have left the path open on the cloud. Prompts
 the runtime builds from a numeric review go through `stage_question` and are not gated.
 
+## The local approval page authenticates the owner
+
+Reaching `127.0.0.1` used to be the whole of the owner check. Any process on the machine
+could open the reviews inbox, read a pending prompt in full, take the form's token from the
+page and post an approval, and the review would be sent under the owner's Claude account
+without the owner ever seeing it.
+
+Each server run mints three values. `token` is the owner's unlock secret, good once. `id`
+addresses the session in the URL. `secret` signs the approval forms and is never sent
+anywhere. They are separate because signing with the unlock token left every form unsigned
+the moment that token was consumed.
+
+The owner exchanges the token once at `/unlock?token=...` for a session path, `/s/<id>/`.
+Every page and every post lives under that path; without it the inbox and every review
+return 401, and nothing in the response says whether a given review exists. A restart
+invalidates the old path.
+
+The session is in the path and not a cookie. Browser cookies are scoped by host and not by
+port, so a cookie for `127.0.0.1` would also be sent to any other service the owner opens
+on another loopback port, which could then read prompts and approve them. These pages
+forbid scripts by their own content-security policy, so `sessionStorage` with a request
+header is not available either. The cost is that the id appears in browser history, the
+same exposure the unlock token already had.
+
+The secret never reaches the MCP caller. `approval_url` stays bare, so ChatGPT cannot
+authenticate. The owner gets the unlock link from the server's own startup output, from the
+session file, or from the browser this process opens itself under `--open-approval`.
+
+The session file sits at `%LOCALAPPDATA%\ask-claude-v7\approval-session-<port>.txt`, one
+per port so two runtimes do not fight over one name. It is created exclusively, so a name
+planted between the unlink and the create is not written through, then narrowed with
+`icacls /inheritance:r /grant:r <account>:F` to a single ACL entry with no inherited ones,
+then written. The grant is `F` and not `R`: `R` locked the owner out of rewriting their own
+session file on the next start, so no token was published at all. There is no fallback to a
+shared temporary directory, where another account could pre-create the path; with no
+private directory the file is not published and the startup line is the only way to get the
+token. The file is deleted once the token is used.
+
+The approval form's token is now derived from the session secret,
+`hmac_sha256(session_token, review_ref)`, rather than being the task's own `csrf`. The task
+csrf is the same value for every reader, so one captured anywhere could be posted anywhere;
+a session-derived token is useless in another session and useless without the cookie.
+
+What this does not do: code running as the owner can read the session file and the browser's
+cookie store. Nothing at this layer stops that. What it does stop is another user account on
+the machine, which cannot read the file, and any process that probes loopback without having
+read it.
+
