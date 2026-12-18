@@ -28,7 +28,11 @@ import threading
 import zipfile
 from pathlib import Path, PurePosixPath
 
-MAX_LOCAL_BYTES = 8 * 1024 * 1024
+# Must equal v8_core.ANALYSIS_MAX_BYTES and cloud_files.MAX_BYTES. It is a literal
+# and not an import because the child worker runs under `python -I`, which keeps
+# this directory off sys.path so untrusted input cannot plant a sibling module.
+# test_v8_core.test_both_runtimes_share_one_analysis_ceiling enforces the match.
+MAX_LOCAL_BYTES = 10 * 1024 * 1024
 MAX_OUTPUT = 256 * 1024
 WORKER_SECONDS = 25
 PROBE_SECONDS = 15
@@ -366,7 +370,7 @@ def local_analyze(transfer_ref, format):
             if not t["verified"] or t["scope"] != "synthetic":
                 raise ValueError("Verify a synthetic transfer first")
             if not 0 < t["size"] <= MAX_LOCAL_BYTES:
-                raise ValueError("Local file reading takes 8 MiB at most")
+                raise ValueError(f"Analysis size limit exceeded: local file reading takes {MAX_LOCAL_BYTES//(1024*1024)} MiB at most")
             raw, expected = t["path"].read_bytes(), t["sha"]
         if hashlib.sha256(raw).hexdigest() != expected:
             raise ValueError("Staging integrity failed")
@@ -389,7 +393,7 @@ def capabilities():
                 limitations=["Offline OCR/transcription and sampled video preview require --offline-media, installed reviewed runtimes and hash-verified assets; not full semantic video analysis.",
                              "Macros, formulas, embedded objects and external links are never run or followed.",
                              "Zip archives are listed, never extracted. Encrypted PDFs are refused.",
-                             "Each reader runs in a child process with a 25-second limit; 8 MiB per file."])
+                             f"Each reader runs in a child process with a 25-second limit; {MAX_LOCAL_BYTES//(1024*1024)} MiB per file."])
     return base
 
 

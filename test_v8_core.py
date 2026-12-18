@@ -9,7 +9,9 @@ import unittest
 import urllib.error
 from unittest.mock import patch
 from http.client import HTTPConnection
+from decimal import Decimal
 import v8_core as core
+import v7_file_engine as engine
 import v7_mcp_adapter as v7
 import v7_local as local
 import v7_local_claude as lc
@@ -164,6 +166,90 @@ class V8Tests(unittest.TestCase):
             self.assertIsNone(app.rpc({"jsonrpc":"2.0","method":"tools/call","params":{"name":"v8_prepare_review"}}))
             self.assertIn("error",app.rpc({"jsonrpc":"1.0","id":5,"method":"tools/list"}))
             self.assertTrue(rpc(app,["bad"])[0])
+    def test_three_row_sample_prepares_and_two_is_the_floor(self):
+        """RC.1 rejected every sample under four rows with a bare REQUEST_REJECTED."""
+        for raw,totals in ((b"amount,vat\n100.01,15.00\n-99.99,-15.00\n4.45,0.67\n",{"amount":"4.47","vat":"0.67"}),
+                           (b"amount,vat\n10.00,1.50\n-4.00,-0.60\n",{"amount":"6.00","vat":"0.90"})):
+            ref=v7.stage_synthetic_bytes(raw)["transfer_ref"]
+            self.refs.append(ref)
+            source=v7.review_inputs(ref)
+            self.assertEqual(len(source["groups"]),2)
+            self.assertEqual(source["reference"],totals)
+            self.assertEqual({k:str(sum(Decimal(g[k]) for g in source["groups"])) for k in totals},
+                             {k:str(Decimal(v)) for k,v in totals.items()})
+        one=v7.stage_synthetic_bytes(b"amount,vat\n1.00,0.15\n")["transfer_ref"]
+        self.refs.append(one)
+        with self.assertRaises(ValueError):
+            v7.review_inputs(one)
+        self.assertEqual(v7.safe_tool_error(ValueError("Minimum rows required: at least 2 numeric data rows"))["error_code"],
+                         "MINIMUM_ROWS_REQUIRED")
+
+    def test_multiline_quoted_csv_field_is_read_not_rejected(self):
+        """RC.1 parsed each physical line on its own, so a quoted newline failed."""
+        raw=('amount,vat,note\r\n'
+             '100.00,15.00,"first line\r\nsecond line"\r\n'
+             '50.00,7.50,"plain"\r\n').encode()
+        out=engine.stream_summary(io.BytesIO(raw),"csv")
+        self.assertEqual(out["analysis"]["rows"],3)
+        self.assertEqual(out["analysis"]["columns"],3)
+        sums={c["column"]:c["sum"] for c in out["analysis"]["numeric_columns"]}
+        self.assertEqual(sums[1],"150.00")
+        self.assertEqual(sums[2],"22.50")
+        self.assertEqual(out["sha256"],hashlib.sha256(raw).hexdigest())
+        # An unterminated quote still fails, and stays bounded.
+        with self.assertRaises((ValueError,__import__("csv").Error)):
+            engine.stream_summary(io.BytesIO(b'amount,vat\n"1.00,15.00\n'),"csv")
+
+    def test_malformed_content_is_not_reported_as_a_size_limit(self):
+        """A bare "limit" pattern also matched the word "delimiter" in RC.1."""
+        cases={"Expecting ',' delimiter: line 3 column 5 (char 40)":"INVALID_FILE_FORMAT",
+               "new-line character seen in unquoted field":"INVALID_FILE_FORMAT",
+               "Invalid file format: the streaming parser could not read this content":"INVALID_FILE_FORMAT",
+               "Streaming parser record or cell limit exceeded":"LIMIT_EXCEEDED",
+               "Analysis size limit exceeded for this parser":"LIMIT_EXCEEDED",
+               "Review row limit exceeded: at most 1000 numeric data rows":"LIMIT_EXCEEDED",
+               "Review request id reused for different inputs":"REQUEST_ID_CONFLICT",
+               "Verify file before analysis":"NOT_VERIFIED"}
+        for message,code in cases.items():
+            self.assertEqual(v7.safe_tool_error(ValueError(message))["error_code"],code,message)
+
+    def test_both_runtimes_share_one_analysis_ceiling(self):
+        """v7_local_files keeps a literal because its child runs under python -I,
+        so this test is what stops the two ceilings from drifting apart."""
+        import cloud_files
+        from v7_local_files import MAX_LOCAL_BYTES
+        self.assertEqual(core.ANALYSIS_MAX_BYTES,10*1024*1024)
+        self.assertEqual(cloud_files.MAX_BYTES,core.ANALYSIS_MAX_BYTES)
+        self.assertEqual(MAX_LOCAL_BYTES,core.ANALYSIS_MAX_BYTES)
+        for app in (local,cloud):
+            status=self.get(app,"v8_status")
+            self.assertEqual(status["analysis_byte_ceiling"],core.ANALYSIS_MAX_BYTES)
+            effective=status["max_analysis_bytes"]
+            self.assertLessEqual(effective,core.ANALYSIS_MAX_BYTES)
+            # A runtime whose gates admit less than the ceiling must say so.
+            self.assertEqual(status["analysis_limit_below_ceiling"],
+                             isinstance(effective,int) and 0<effective<core.ANALYSIS_MAX_BYTES)
+
+    def test_isolated_child_workers_import_nothing_from_their_own_directory(self):
+        """Each of these files is spawned as `python -I <file>`, which keeps its own
+        directory off sys.path so untrusted file bytes cannot plant a sibling module.
+        A module-level sibling import therefore breaks every spawn, and only on the
+        platform whose parsers are installed. Two commits made that mistake."""
+        import subprocess,sys,pathlib
+        for name in ("cloud_files.py","v7_local_files.py","v7_file_engine.py"):
+            path=pathlib.Path(__file__).with_name(name)
+            done=subprocess.run([sys.executable,"-I",str(path),"csv"],input=b"",
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+            self.assertNotIn(b"ModuleNotFoundError",done.stderr,name)
+            self.assertNotIn(b"ImportError",done.stderr,name)
+
+    def test_contract_publishes_the_review_row_bounds(self):
+        for app in (local,cloud):
+            status=self.get(app,"v8_status")
+            self.assertEqual(status["review_row_bounds"]["min_rows"],v7.MIN_REVIEW_ROWS)
+            self.assertEqual(status["review_row_bounds"]["max_rows"],v7.MAX_REVIEW_ROWS)
+            self.assertTrue(status["quoted_multiline_records"])
+
     def test_parallel_identical_prepare_allocates_one_review(self):
         with patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch("urllib.request.urlopen") as send:
             out=[]

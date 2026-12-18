@@ -19,6 +19,10 @@ MAX_DECIMAL_EXPONENT = 24
 EXACT_PRECISION = 96
 FINANCIAL_HEADER = re.compile(r"(?:^|[^a-z0-9])(?:amount|vat|tax|net|gross|cost|price|total|quantity|qty|balance|paid|discount|rejection|on_hand|reorder_level)(?:$|[^a-z0-9])|المبلغ|الضريبة|السعر|التكلفة|الإجمالي|الرصيد|الكمية", re.I)
 
+class LimitExceeded(ValueError):
+    """A bounded-reader limit was reached. Distinct from malformed content, so the
+    worker can report the two with different exit codes and different error codes."""
+
 def bounded_decimal(value, *, aggregate=False):
     if isinstance(value, bool):
         raise ValueError("Boolean is not a numeric amount")
@@ -64,7 +68,7 @@ def table_summary(rows, *, header=True, max_rows=None, max_cells=STREAM_MAX_CELL
         for row in iterator:
             row=list(row); n+=1; seen+=len(row)
             if not row or len(row)>max_columns or seen>max_cells or (max_rows is not None and n>max_rows):
-                raise ValueError("Table size limit")
+                raise LimitExceeded("Table size limit")
             if n==1:
                 first=[str(x if x is not None else "")[:100] for x in row]
                 if header is None:
@@ -154,12 +158,23 @@ def stream_summary(binary, format):
         analysis = {"characters": characters, "lines": lines, "words": words,
                     "excerpt": excerpt, "excerpt_truncated": characters > len(excerpt)}
     elif format in ("csv", "tsv"):
-        def records():
+        # One reader over the whole stream, so a quoted field may span physical
+        # lines. Memory stays bounded: STREAM_MAX_LINE caps each physical line and
+        # also caps the characters accumulated since the last completed record, so
+        # an unterminated quote cannot pull the whole file into one field.
+        pending=[0]
+        def physical_lines():
             while line := source.readline(STREAM_MAX_LINE+1):
                 if len(line)>STREAM_MAX_LINE:
-                    raise ValueError("Record length limit")
-                # Bounded single physical record; multiline quoted fields fail closed.
-                yield next(csv.reader([line],delimiter="," if format=="csv" else "\t",strict=True))
+                    raise LimitExceeded("Record length limit")
+                pending[0]+=len(line)
+                if pending[0]>STREAM_MAX_LINE:
+                    raise LimitExceeded("Record length limit")
+                yield line
+        def records():
+            for row in csv.reader(physical_lines(),delimiter="," if format=="csv" else "\t",strict=True):
+                pending[0]=0
+                yield row
         analysis=table_summary(records(),header=True,rectangular=True)
         if not analysis["rows"]:
             raise ValueError("Empty table")
@@ -183,6 +198,10 @@ if __name__ == "__main__":
         # Windows uses only the fixed-buffer text/table parser and the parent
         # process timeout; no compressed/binary/media parsers or POSIX rlimits.
         print(json.dumps(stream_summary(sys.stdin.buffer,sys.argv[1]),ensure_ascii=True))
+    # Exit 2 means a bounded-reader limit, exit 1 means content the reader could
+    # not parse. The parent turns the two into different error codes.
+    except LimitExceeded:
+        raise SystemExit(2)
     except (ValueError, OSError, ArithmeticError, csv.Error, IndexError):
         raise SystemExit(1)
 
@@ -217,7 +236,7 @@ def csv_reference(path, columns, encoding="utf-8-sig"):
                 raise ValueError("Malformed row")
             count+=1
             if (count+1)*len(reader.fieldnames)>STREAM_MAX_CELLS:
-                raise ValueError("Cell limit")
+                raise LimitExceeded("Cell limit")
             for key in columns:
                 totals[key]+=bounded_decimal(row[key])
         if not count:
