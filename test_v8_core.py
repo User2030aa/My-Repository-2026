@@ -241,6 +241,7 @@ class StandaloneQuestionTests(unittest.TestCase):
                         time.sleep(.02)
                     self.assertEqual(result["status"],"completed")
                     self.assertEqual(result["answer"],"0 degrees Celsius")
+                    self.assertEqual(result["verification_status"],"unverified_free_text")
                     with self.assertRaises(ValueError):backend.approve(ref,stored["csrf"],stored["sha"])
                     self.assertEqual(rpc(app,"v8_question_result",**fields)[1],result)
                     self.assertIsNone(rpc(app,"v8_prepare_question",**args)[1]["approval_url"])
@@ -249,5 +250,82 @@ class StandaloneQuestionTests(unittest.TestCase):
                 finally:
                     backend.STATE.pop(ref,None)
                     app.V8_QUESTIONS.jobs.pop(key,None)
+
+
+class DeterministicVerifierTests(unittest.TestCase):
+    def tree(self):
+        nodes=[{"path":"","left":[1,2,3,4],"right":[5,6,7,8]},
+               {"path":"E","left":[9,10,11],"right":[1,2,3]}]
+        nodes.extend({"path":s,"left":[1,2,5],"right":[3,6,9]} for s in "LR")
+        table={
+            "EE":([12],[1],[(12,True),None,(12,False)]),
+            "EL":([9],[10],[(9,True),(11,True),(10,True)]),
+            "ER":([9],[10],[(10,False),(11,False),(9,False)]),
+            "LL":([1],[2],[(1,True),(6,False),(2,True)]),
+            "LE":([7],[8],[(8,False),(4,True),(7,False)]),
+            "LR":([3],[9],[(3,True),(5,False),None]),
+            "RL":([3],[9],[None,(5,True),(3,False)]),
+            "RE":([7],[8],[(7,True),(4,False),(8,True)]),
+            "RR":([1],[2],[(2,False),(6,True),(1,False)])}
+        for path,(left,right,outcomes) in table.items():
+            nodes.append({"path":path,"left":left,"right":right})
+            for side,outcome in zip("LER",outcomes):
+                leaf={"path":path+side}
+                if outcome is None:leaf["impossible"]=True
+                else:leaf.update(ball=outcome[0],heavier=outcome[1])
+                nodes.append(leaf)
+        return nodes
+    def test_all_24_balance_scenarios_both_runtimes(self):
+        nodes=self.tree()
+        with patch.dict("os.environ",{"CLOUD_V7_EXCHANGE":"approved"}),patch("urllib.request.urlopen") as send:
+            for app in (local,cloud):
+                bad,result=rpc(app,"v8_verify_balance_tree",ball_count=12,max_weighings=3,nodes=nodes)
+                self.assertFalse(bad,result)
+                self.assertTrue(result["passed"])
+                self.assertEqual(result["scenario_count"],24)
+                self.assertEqual(result["passed_scenarios"],24)
+                self.assertEqual(result["distinct_terminal_outcomes"],24)
+                self.assertEqual(result["provider_calls"],0)
+            send.assert_not_called()
+    def test_wrong_diagnosis_counterexample(self):
+        nodes=self.tree()
+        next(n for n in nodes if n["path"]=="EEE").update(impossible=True)
+        victim=next(n for n in nodes if n["path"]=="EEL");victim["heavier"]=False
+        result=core.verify_balance_tree(12,3,nodes)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["passed_scenarios"],23)
+        self.assertEqual(result["counterexamples"][0]["scenario"],{"ball":12,"heavier":True})
+    def test_incomplete_or_illegal_tree_fails_closed(self):
+        nodes=self.tree()
+        with self.assertRaises(ValueError):core.verify_balance_tree(12,3,nodes[:-1])
+        nodes[0]["left"]=[1,2,3,5]
+        with self.assertRaises(ValueError):core.verify_balance_tree(12,3,nodes)
+        with self.assertRaises(ValueError):core.verify_balance_tree(12,6,self.tree())
+    def test_false_impossible_path_claim_not_accepted(self):
+        nodes=self.tree()
+        leaf=next(n for n in nodes if n["path"]=="EEE")
+        leaf.pop("impossible")
+        leaf.update(ball=12,heavier=True)
+        result=core.verify_balance_tree(12,3,nodes)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["passed_scenarios"],24)
+        self.assertEqual(result["false_diagnoses_on_impossible_paths"],["EEE"])
+    def test_exact_arithmetic_and_wrong_claim_both_runtimes(self):
+        claims=[{"left":{"op":"add","args":["0.1","0.2"]},"right":"0.3"},
+                {"left":{"op":"div","args":["1","3"]},"right":"0.333"}]
+        with patch.dict("os.environ",{"CLOUD_V7_EXCHANGE":"approved"}),patch("urllib.request.urlopen") as send:
+            for app in (local,cloud):
+                bad,result=rpc(app,"v8_verify_arithmetic",claims=claims)
+                self.assertFalse(bad,result);self.assertFalse(result["passed"])
+                self.assertEqual(result["passed_claims"],1)
+                self.assertEqual(result["rows"][1]["delta_exact"],"1/3000")
+                self.assertTrue(core.verify_arithmetic(claims[:1])["passed"])
+            send.assert_not_called()
+    def test_arithmetic_invalid_and_resource_bounds(self):
+        for expr in ({"op":"div","args":["1","0"]},"__import__('os')","1e1000",3,{"op":"pow","args":["2","1000"]}):
+            with self.assertRaises(ValueError):core.verify_arithmetic([{"left":expr,"right":"1"}])
+        deep="1"
+        for _ in range(10):deep={"op":"add","args":[deep,"1"]}
+        with self.assertRaises(ValueError):core.verify_arithmetic([{"left":deep,"right":"11"}])
 
 if __name__=="__main__":unittest.main()
