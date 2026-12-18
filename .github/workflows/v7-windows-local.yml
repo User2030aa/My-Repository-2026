@@ -6,6 +6,8 @@ on:
       - 'v8_*.py'
       - 'test_v7_*.py'
       - 'test_v8_*.py'
+      - 'bench_v8_latency.py'
+      - 'test_bench_v8_latency.py'
       - 'install_v7_local.py'
       - '*AskClaude7.cmd'
       - '*AskClaude8.cmd'
@@ -21,6 +23,8 @@ on:
       - 'v8_*.py'
       - 'test_v7_*.py'
       - 'test_v8_*.py'
+      - 'bench_v8_latency.py'
+      - 'test_bench_v8_latency.py'
       - 'install_v7_local.py'
       - '*AskClaude7.cmd'
       - '*AskClaude8.cmd'
@@ -44,7 +48,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Synthetic local MCP and file worker tests
-        run: python -m unittest -v test_v7_local test_v7_local_claude test_v7_local_files test_v7_file_engine test_v7_transfer test_v7_installer test_v7_verification test_v8_core test_v7_hardening.HardeningTests.test_real_process_restart_local_synthetic_journal test_v7_hardening.HardeningTests.test_sanitized_cli_errors test_v7_hardening.HardeningTests.test_offline_opt_in_default_disabled
+        run: python -m unittest -v test_v7_local test_v7_local_claude test_v7_local_files test_v7_file_engine test_v7_transfer test_v7_installer test_v7_verification test_v8_core test_bench_v8_latency test_v7_hardening.HardeningTests.test_real_process_restart_local_synthetic_journal test_v7_hardening.HardeningTests.test_sanitized_cli_errors test_v7_hardening.HardeningTests.test_offline_opt_in_default_disabled
       - name: Local runtime self-test
         run: python v7_local.py --self-test
 
