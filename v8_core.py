@@ -87,7 +87,8 @@ def contract(runtime, provider_enabled, staging, caps):
             "provider_enabled":bool(provider_enabled),"provider_verified_by_status_probe":False,
             "approval_required":True,"provider_automatic_retry":False,
             "independent_review":"synthetic numeric aggregate buckets; sealed ChatGPT totals omitted from Claude prompt",
-            "scope":"synthetic review only; public staging only where separately enabled; never public/private provider dispatch",
+            "scope":"synthetic numeric review; separately attested non-confidential standalone questions; no private data or raw file dispatch",
+            "standalone_questions":{"enabled":bool(provider_enabled),"max_characters":1000,"requires_public_nonconfidential_attestation":True,"approval_required":True},
             "staging":staging,"native_formats":sorted(caps.get("native_formats",{})),
             "streaming_formats":caps.get("streaming_formats",[]),
             "max_analysis_bytes":caps.get("max_analysis_bytes"),
@@ -198,6 +199,87 @@ class ReviewManager:
             if report:out["report"]=copy.deepcopy(report)
             return out
 
+
+class QuestionManager:
+    """Standalone public question; approval backend is the only dispatch path."""
+    TTL=600
+    MAX=32
+    def __init__(self,runtime,prepare,result):
+        self.runtime,self.prepare_backend,self.result_backend=runtime,prepare,result
+        self.lock=threading.RLock()
+        self.jobs={}
+    def _prune(self):
+        for key,job in list(self.jobs.items()):
+            if job["expires"]<=time.monotonic():self.jobs.pop(key,None)
+    def prepare(self,question,public_nonconfidential,request_id):
+        if public_nonconfidential is not True:
+            raise ValueError("Explicit non-confidential question attestation required")
+        if not isinstance(question,str) or not question.strip() or len(question)>1000:
+            raise ValueError("Standalone question must contain 1 to 1000 characters")
+        try:
+            raw=question.encode("utf-8")
+        except UnicodeError:
+            raise ValueError("Invalid question encoding") from None
+        if len(raw)>4096 or any(ord(c)<32 and c not in "\n\r\t" for c in question):
+            raise ValueError("Invalid question text")
+        if not isinstance(request_id,str) or not 8<=len(request_id)<=80 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in request_id):
+            raise ValueError("Invalid question request id")
+        identity=hashlib.sha256(raw).hexdigest()
+        with self.lock:
+            self._prune()
+            if request_id in self.jobs:
+                job=self.jobs[request_id]
+                if not secrets.compare_digest(job["identity"],identity):
+                    raise ValueError("Question request id reused for different inputs")
+                out={**copy.deepcopy(job["preview"]),"replayed":True}
+                if "observed" in job:
+                    out.update(job["observed"])
+                    if out["status"]!="pending":out["approval_url"]=None
+                out["expires_in"]=max(0,int(job["expires"]-time.monotonic()))
+                return out
+            if len(self.jobs)>=self.MAX:raise ValueError("Question quota exceeded")
+            p=self.prepare_backend(question)
+            ref=p.get("review_ref",p.get("report_ref"))
+            if not isinstance(ref,str) or p.get("preview_sha256")!=identity or p.get("external_sent") is not False:
+                raise ValueError("Question approval preview verification failed")
+            out={"request_id":request_id,"review_ref":ref,"preview_sha256":identity,
+                 "claude_preview":question,"approval_url":p["approval_url"],"runtime":self.runtime,
+                 "status":"pending","external_sent":False,"provider_attempted":False,
+                 "provider_automatic_retry":False,"expires_in":self.TTL,"replayed":False}
+            self.jobs[request_id]={"identity":identity,"preview":out,"expires":time.monotonic()+self.TTL}
+            return copy.deepcopy(out)
+    def result(self,request_id,review_ref,preview_sha256):
+        if not all(isinstance(x,str) for x in (request_id,review_ref,preview_sha256)):
+            raise ValueError("Invalid question result arguments")
+        with self.lock:
+            self._prune()
+            job=self.jobs.get(request_id)
+            if not job:raise ValueError("Unknown or expired question")
+            p=job["preview"]
+            if not secrets.compare_digest(p["review_ref"],review_ref) or not secrets.compare_digest(p["preview_sha256"],preview_sha256):
+                raise ValueError("Preview SHA-256 verification failed")
+            if "terminal" in job:return copy.deepcopy(job["terminal"])
+            raw=self.result_backend(review_ref,preview_sha256)
+            status={"done":"completed","sending":"running","error":"failed"}.get(raw.get("status"),raw.get("status"))
+            if status not in ("pending","running","rejected","blocked","failed","partial","completed"):
+                raise ValueError("Unrecognized question result status")
+            out={"request_id":request_id,"review_ref":review_ref,"runtime":self.runtime,
+                 "status":status,"external_sent":raw.get("external_sent"),
+                 "provider_attempted":raw.get("provider_attempted"),
+                 "provider_automatic_retry":False}
+            if status in ("completed","partial"):
+                answer=raw.get("answer",raw.get("claude_response"))
+                if not isinstance(answer,str) or not answer.strip():
+                    out.update(status="unverified",error_code="PROVIDER_NO_TEXT")
+                else:
+                    out.update(answer=answer,model_result_provenance="owner_approved_"+self.runtime+"_provider_response")
+                out["provider_attempted"]=True
+            for key in ("error_code","retry_after_seconds","reason"):
+                if key in raw:out[key]=raw[key]
+            job["observed"]={k:out[k] for k in ("status","external_sent","provider_attempted")}
+            if out["status"] not in ("pending","running","blocked"):job["terminal"]=copy.deepcopy(out)
+            return out
+
 def review_tools(schema, ref, totals, string, integer):
     result=[
         schema("v8_status","Common V8 runtime contract; no provider call.",{}),
@@ -206,10 +288,14 @@ def review_tools(schema, ref, totals, string, integer):
                {**ref,"chatgpt":totals,"request_id":string}),
         schema("v8_review_result","Fetch a committed owner-approved review; never dispatch or retry a provider.",
                {"request_id":string,"review_ref":string,"preview_sha256":string}),
+        schema("v8_prepare_question","Prepare one explicitly requested standalone non-confidential question; exact text shown for owner approval, no attachments, no private data, no send.",
+               {"question":{"type":"string","minLength":1,"maxLength":1000},"public_nonconfidential":{"type":"boolean"},"request_id":string}),
+        schema("v8_question_result","Retrieve owner-approved answer; never send or automatically retry.",
+               {"request_id":string,"review_ref":string,"preview_sha256":string}),
         schema("v8_download_chunk","Read a verified synthetic report by checksum-checked chunks.",
                {**ref,"offset":integer,"length":integer})
     ]
     for t in result:
-        t["annotations"]["readOnlyHint"]=t["name"] in ("v8_status","v8_diagnostics","v8_download_chunk")
+        t["annotations"]["readOnlyHint"]=t["name"] in ("v8_status","v8_diagnostics","v8_download_chunk","v8_question_result")
         if t["name"]=="v8_download_chunk":t["inputSchema"]["required"]=["transfer_ref"]
     return result
