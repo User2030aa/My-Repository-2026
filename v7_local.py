@@ -53,7 +53,8 @@ def v8_status():
 V8_TOOLS=v8.review_tools(v7.schema,v7.REF,v7.TOTALS,v7.S,v7.I)
 V8_CALLS={"v8_status":v8_status,"v8_diagnostics":v8.diagnostics,"v8_prepare_review":V8_MANAGER.prepare,
           "v8_review_result":V8_MANAGER.result,"v8_prepare_question":V8_QUESTIONS.prepare,
-          "v8_question_result":V8_QUESTIONS.result,"v8_download_chunk":v7.v7_download_chunk}
+          "v8_question_result":V8_QUESTIONS.result,"v8_verify_balance_tree":v8.verify_balance_tree,
+          "v8_verify_arithmetic":v8.verify_arithmetic,"v8_download_chunk":v7.v7_download_chunk}
 def tools():
     return LOCAL_TOOLS+V8_TOOLS+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
 
