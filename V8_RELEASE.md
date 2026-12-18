@@ -22,6 +22,27 @@ Keep v7_status as a compatibility check, then refresh the MCP developer connecto
 - Both runtimes share one analysis ceiling, `v8_core.ANALYSIS_MAX_BYTES`, reported as `analysis_byte_ceiling`. A runtime's own feature gates may admit less: `max_analysis_bytes` is the effective limit and `analysis_limit_below_ceiling` says when the two differ, so the gap is reported rather than discovered by a failed call. Cloud still starts at 1 MiB until the media and large-upload gates are approved. Format coverage stays deliberately unequal: ZIP listing and XLSM run locally only. The cloud limitation list excludes archives and macro-bearing workbooks, and the owner decided on 18 December 2026 to keep that exclusion rather than widen a public endpoint. This is a recorded decision, not an open parity item, so a future audit should not reopen it as a defect.
 Both runtimes use the same V8 schemas and report structure. The new common review is **aggregate arithmetic**, not an independent semantic reading of every file format. Existing V7 local file reviews remain available. Actual provider success requires new owner-approved operational testing; simulated tests are not real Claude results.
 
+## Response time under concurrency
+`bench_v8_latency.py` measures tool latency so this stops being an impression. It runs the
+same synthetic workload twice, once straight against `rpc()` with no sockets and once over
+loopback HTTP, and prints min/p50/p90/max per operation at each concurrency level. The
+difference between the two transports is the transport cost; what remains is the tool cost.
+A tunnel sits outside both and is measured with `--port` against a server reached through it.
+It calls only read-side and analysis tools from a fixed allowlist, checks every reply for
+`external_calls == 0`, releases its fixture, and starts its own server on a free port so
+18765 is untouched.
+
+    python bench_v8_latency.py --concurrency 1 8 16 --repeat 4 --json results.json
+
+First local run, 1000-row fixture, Windows, in-process then loopback: `v8_diagnostics` and
+`v8_download_chunk` stay near a millisecond at every level. `v8_status` and
+`v7_file_capabilities` rise from about 21 ms at one caller to about 160 ms at sixteen,
+because each call re-probes media readiness. `v7_analyze_file` stays near 110-160 ms
+whenever it runs, but at eight callers 27 of 32 calls and at sixteen 57 of 64 return
+`WORKER_BUSY`: `cloud_files.SLOTS` admits one streaming analysis at a time and refuses the
+rest outright rather than queueing them. So the audit's slowness under load is mostly a
+single-slot refusal and a repeated readiness probe, not a slow parser. Both are open.
+
 ## Recovery and release gates
 Cloud free instance can sleep/restart and has ephemeral storage. Re-stage original permitted bytes; pending approval never replays on restart. Local synthetic staging can resume within TTL, but approval state is not persisted. If dispatch outcome is unknown, do not automatically retry. Local and cloud provider rate/quota errors are bounded and sanitized; external_sent is unknown when no verified reply arrived. Report retrieval may be retried without a second provider request.
 CI covers exclusive listeners (including Windows), identical V8 schemas, correlation IDs, duplicate/parallel preparation, wrong preview hashes, expiry, provider-disabled and 429 fail-closed behavior, approval single use, disagreement by one cent, report SHA, V7 backward compatibility.
