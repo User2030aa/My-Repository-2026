@@ -83,7 +83,11 @@ def rpc(message):
         versions=("2025-03-26","2025-06-18","2025-11-25")
         requested=params.get("protocolVersion")
         return ok({"protocolVersion":requested if requested in versions else versions[-1],
-                   "serverInfo":{"name":"ask-claude-v7-local-synthetic","version":VERSION},
+                   # The name keeps "v7" for connectors cached on the caller's side, as
+                   # V8_RELEASE.md records for the v7_* tool names. It is therefore no
+                   # longer the thing that says which contract this is: these two are.
+                   "serverInfo":{"name":"ask-claude-v7-local-synthetic","version":VERSION,
+                                 "generation":"v8","contract":v8.CONTRACT},
                    "capabilities":{"tools":{"listChanged":False}}})
     if method=="ping": return ok({})
     if method=="tools/list": return ok({"tools":tools()})

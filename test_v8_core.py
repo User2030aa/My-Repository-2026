@@ -436,6 +436,29 @@ class V8Tests(unittest.TestCase):
                 self.assertEqual(self.get(app, "v8_status")["standalone_questions"]["max_answer_characters"],
                                  core.ANSWER_MAX_CHARACTERS)
 
+    def test_every_runtime_declares_its_generation_and_contract(self):
+        """The advertised names are frozen for connectors cached on the caller's side, so
+        the local one still reads v7 while serving the v8.1 contract. The name cannot be
+        what tells a caller which contract it reached."""
+        import cloud_tools
+        for app in (local, cloud):
+            info = app.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                            "params": {}})["result"]["serverInfo"]
+            self.assertEqual(info["generation"], "v8", info["name"])
+            self.assertEqual(info["contract"], core.CONTRACT, info["name"])
+        demo = cloud_tools.rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                "params": {}})["result"]["serverInfo"]
+        self.assertEqual(demo["generation"], "v6")
+        self.assertIsNone(demo["contract"], "the V6 demo speaks no V8 contract")
+
+    def test_one_version_string_for_every_v6_surface(self):
+        """Three constants for one generation had drifted to 6.0.0-preview.3,
+        6.0.0-cloud-preview.3 and 6.0.0-cloud-preview.6.3."""
+        import cloud_tools, shared_v6
+        self.assertEqual(shared_v6.VERSION, cloud_tools.VERSION)
+        self.assertEqual(shared_v6.VERSION, cloud.VERSION)
+        self.assertNotEqual(shared_v6.VERSION, core.VERSION)
+
     def test_contract_publishes_the_review_row_bounds(self):
         for app in (local,cloud):
             status=self.get(app,"v8_status")

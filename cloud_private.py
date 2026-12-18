@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from shared_v6 import TOOLS as DEMOS, HANDLERS
 from cloud_tools import rpc as demo_rpc, NUMBER
 
-VERSION = "6.0.0-cloud-preview.6.3"
+from shared_v6 import VERSION  # the V6 fallback version, shared with the other V6 surfaces
 BASE = "https://ask-claude-cloud-preview-2026.onrender.com"
 LIVE = os.getenv("CLOUD_CLAUDE_LIVE", "") == "approved"
 MODEL = os.getenv("CLAUDE_MODEL", "").strip()
@@ -423,7 +423,12 @@ def rpc(message):
                     t["description"]="Synthetic files, or explicitly attested public non-confidential files (synthetic=false, public_data=true). No personal data; no Claude send."
         return {"jsonrpc":"2.0","id":ident,"result":{"tools":available}}
     if method=="initialize":
-        r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private","version":v7.VERSION if v7.enabled() else VERSION};return r
+        r=demo_rpc(message);r["result"]["serverInfo"]={"name":"ask-claude-cloud-private",
+            "version":v7.VERSION if v7.enabled() else VERSION,
+            # The name is fixed for cached connectors, so it still says neither the
+            # generation nor the contract. These two say both, without a rename.
+            "generation":"v8" if v7.enabled() else "v6",
+            "contract":v8.CONTRACT if v7.enabled() else None};return r
     if method!="tools/call" or (isinstance(p.get("name"),str) and p.get("name") in HANDLERS): return demo_rpc(message)
     def invoke():
         name=p["name"]

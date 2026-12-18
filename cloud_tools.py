@@ -5,7 +5,7 @@ from email.parser import BytesParser
 from email.policy import default
 
 from shared_v6 import TOOLS as V6_TOOLS, call as v6_call, HANDLERS as V6_HANDLERS
-VERSION = "6.0.0-cloud-preview.3"
+from shared_v6 import VERSION  # one V6 version for every V6 surface
 MAX_FILE = 65536
 MAX_BODY = MAX_FILE + 4096
 NUMBER = re.compile(r"[0-9]{1,9}(?:\.[0-9]{1,2})?\Z")
@@ -79,7 +79,7 @@ def rpc(message):
         requested = params.get("protocolVersion")
         versions = ("2025-03-26", "2025-06-18", "2025-11-25")
         return ok({"protocolVersion":requested if requested in versions else versions[-1],
-                   "serverInfo":{"name":"ask-claude-cloud-public-demo","version":VERSION},
+                   "serverInfo":{"name":"ask-claude-cloud-public-demo","version":VERSION,"generation":"v6","contract":None},
                    "capabilities":{"tools":{"listChanged":False}}})
     if method == "ping":
         return ok({})

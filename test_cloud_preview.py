@@ -12,6 +12,11 @@ import sys
 from pathlib import Path
 import cloud_preview as app
 
+def shared_v6_version():
+    import shared_v6
+    return shared_v6.VERSION
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
@@ -98,7 +103,8 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/v6-demo")[0], 401)
             status, body = self.request("GET", "/v6-demo", auth=self.auth)
             self.assertEqual(status, 200)
-            self.assertIn("6.0.0-preview.3", body)
+            # From shared_v6.VERSION, now the single V6 version for every V6 surface.
+            self.assertIn(shared_v6_version(), body)
 
     def test_csv_route_requires_auth(self):
         with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
