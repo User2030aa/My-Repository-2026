@@ -174,4 +174,80 @@ class V8Tests(unittest.TestCase):
             self.assertEqual(len({x["review_ref"] for x in out}),1)
             self.assertEqual(sum(not x["replayed"] for x in out),1)
             send.assert_not_called()
+
+class StandaloneQuestionTests(unittest.TestCase):
+    def test_question_manager_no_dispatch_and_replay(self):
+        import hashlib
+        sent=[]
+        state={"status":"pending","external_sent":False}
+        def prepare(q):
+            sent.append(q)
+            return {"review_ref":"test-review","preview_sha256":hashlib.sha256(q.encode()).hexdigest(),
+                    "approval_url":"http://127.0.0.1/approval","external_sent":False}
+        manager=core.QuestionManager("local",prepare,lambda *_:dict(state))
+        q="متى يبدأ البرد؟"
+        p=manager.prepare(q,True,"question-123")
+        self.assertEqual(p["claude_preview"],q)
+        self.assertFalse(p["external_sent"])
+        self.assertTrue(manager.prepare(q,True,"question-123")["replayed"])
+        self.assertEqual(sent,[q])
+        with self.assertRaises(ValueError):manager.prepare("different",True,"question-123")
+        with self.assertRaises(ValueError):manager.prepare(q,False,"question-456")
+        with self.assertRaises(ValueError):manager.prepare("x"*1001,True,"question-456")
+        with self.assertRaises(ValueError):manager.result("question-123","test-review","bad")
+        self.assertEqual(manager.result("question-123","test-review",p["preview_sha256"])["status"],"pending")
+        state.update(status="done",external_sent=True,answer="Simulated answer")
+        result=manager.result("question-123","test-review",p["preview_sha256"])
+        self.assertEqual(result["status"],"completed")
+        self.assertEqual(result["answer"],"Simulated answer")
+        self.assertTrue(result["provider_attempted"])
+        self.assertIsNone(manager.prepare(q,True,"question-123")["approval_url"])
+        self.assertEqual(sent,[q])
+    def test_question_cloud_partial_no_retry(self):
+        import hashlib
+        prepare=lambda q:{"report_ref":"abc","preview_sha256":hashlib.sha256(q.encode()).hexdigest(),
+                          "approval_url":"https://example.invalid","external_sent":False}
+        manager=core.QuestionManager("cloud",prepare,lambda *_:{"status":"partial","external_sent":True,"claude_response":"Incomplete"})
+        p=manager.prepare("Public question",True,"question-abc")
+        r=manager.result("question-abc","abc",p["preview_sha256"])
+        self.assertEqual(r["status"],"partial")
+        self.assertEqual(r["answer"],"Incomplete")
+        self.assertFalse(r["provider_automatic_retry"])
+        self.assertIsNone(manager.prepare("Public question",True,"question-abc")["approval_url"])
+
+    def test_direct_question_both_runtime_approval_paths(self):
+        question="What is the freezing point of water?"
+        with patch.dict("os.environ",{"CLOUD_V7_EXCHANGE":"approved"}),patch.dict(local.LOCAL_CLAUDE,{"enabled":True}),patch.multiple(cloud,LIVE=True,KEY="test-only",MODEL="mock"),patch.dict(lc.RUNNER,{"run":lambda prompt:"0 degrees Celsius"}),patch("urllib.request.urlopen") as send:
+            for app,backend in ((local,lc),(cloud,cloud)):
+                key="question-"+("local" if app is local else "cloud")
+                args={"question":question,"public_nonconfidential":True,"request_id":key}
+                bad,p=rpc(app,"v8_prepare_question",**args)
+                self.assertFalse(bad,p)
+                ref=p["review_ref"];stored=backend.STATE[ref]
+                try:
+                    self.assertEqual(stored["prompt"],question)
+                    fields={k:p[k] for k in ("request_id","review_ref","preview_sha256")}
+                    bad,pending=rpc(app,"v8_question_result",**fields)
+                    self.assertFalse(bad,pending)
+                    self.assertFalse(pending["external_sent"])
+                    send.assert_not_called()
+                    if app is cloud:
+                        send.return_value.__enter__.return_value.read.return_value=json.dumps({"content":[{"type":"text","text":"0 degrees Celsius"}]}).encode()
+                    backend.approve(ref,stored["csrf"],stored["sha"])
+                    for _ in range(100):
+                        bad,result=rpc(app,"v8_question_result",**fields)
+                        self.assertFalse(bad,result)
+                        if result["status"]=="completed":break
+                        time.sleep(.02)
+                    self.assertEqual(result["status"],"completed")
+                    self.assertEqual(result["answer"],"0 degrees Celsius")
+                    with self.assertRaises(ValueError):backend.approve(ref,stored["csrf"],stored["sha"])
+                    self.assertEqual(rpc(app,"v8_question_result",**fields)[1],result)
+                    self.assertIsNone(rpc(app,"v8_prepare_question",**args)[1]["approval_url"])
+                    if app is cloud:send.assert_called_once()
+                    else:send.assert_not_called()
+                finally:
+                    backend.STATE.pop(ref,None)
+                    app.V8_QUESTIONS.jobs.pop(key,None)
+
 if __name__=="__main__":unittest.main()
