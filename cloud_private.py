@@ -377,11 +377,17 @@ def _result_v8(ref,sha):
         result.update(status="unverified",error_code="PROVIDER_PARTIAL")
     return result
 V8_MANAGER=v8.ReviewManager("cloud",_prepare_v8,_result_v8,v7.review_inputs,v7.review_totals,v7.reconcile,v7.stage_synthetic_bytes,v7.v7_resume_transfer)
+def _prepare_question(question):
+    if not (LIVE and MODEL and KEY):raise ValueError("Cloud provider disabled; owner credit approval required")
+    ref=create({"status":"pending","prompt":question,"sha":digest(question),"csrf":secrets.token_urlsafe(32)})
+    return {"report_ref":ref,"preview_sha256":digest(question),"claude_preview":question,"approval_url":BASE+"/private-review/"+ref,"external_sent":False}
+V8_QUESTIONS=v8.QuestionManager("cloud",_prepare_question,confirm)
 def v8_status():
     return v8.contract("cloud",bool(LIVE and MODEL and KEY),v7.v7_status(),v7.v7_file_capabilities())
 V8_TOOLS=v8.review_tools(v7.schema,v7.REF,v7.TOTALS,v7.S,v7.I)
 V8_CALLS={"v8_status":v8_status,"v8_diagnostics":v8.diagnostics,"v8_prepare_review":V8_MANAGER.prepare,
-          "v8_review_result":V8_MANAGER.result,"v8_download_chunk":v7.v7_download_chunk}
+          "v8_review_result":V8_MANAGER.result,"v8_prepare_question":V8_QUESTIONS.prepare,
+          "v8_question_result":V8_QUESTIONS.result,"v8_download_chunk":v7.v7_download_chunk}
 def rpc(message):
     if not isinstance(message,dict) or message.get("jsonrpc")!="2.0": return demo_rpc(message)
     if "id" not in message:return None
