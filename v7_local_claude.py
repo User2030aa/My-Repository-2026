@@ -559,14 +559,36 @@ class ApprovalHandler(BaseHTTPRequestHandler):
                                sha=task["sha"], csrf=task["csrf"])
         self._send(200, page)
 
-    def do_POST(self):
-        ref = self._ref()
-        if not self._local() or not ref:
-            return self.send_error(403 if not self._local() else 404)
+    def _body_size(self):
+        """The posted length when it is within bounds, else None. Never trust the header."""
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 4096:
-                raise ValueError()
+        except ValueError:
+            return None
+        return size if 0 < size <= 4096 else None
+
+    def _drain(self, size):
+        """Read a refused request's body before answering.
+
+        Closing a socket that still holds unread bytes makes Windows reset the
+        connection, so the caller sees a dropped connection instead of the refusal.
+        Bounded by the same 4096 bytes the handler accepts.
+        """
+        if size:
+            try:
+                self.rfile.read(size)
+            except OSError:
+                pass
+
+    def do_POST(self):
+        ref = self._ref()
+        size = self._body_size()
+        if not self._local() or not ref:
+            self._drain(size)
+            return self.send_error(403 if not self._local() else 404)
+        if size is None:
+            return self._note(400, "Not accepted: invalid, expired or already decided.")
+        try:
             form = parse_qs(self.rfile.read(size).decode())
             action = form.get("action", ["approve"])[0]
             decide(ref, form["csrf"][0], form["sha"][0], action)

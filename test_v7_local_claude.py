@@ -1,3 +1,11 @@
+"""Owner-approved local Claude reviews: the approval page, the CLI lockdown and the V8 contract.
+
+No provider call and no network call: RUNNER is replaced with a stub reply and nothing
+reaches a model. Synthetic bytes only.
+
+Merged from two suites: the approval-page, audit and CLI coverage written for the cloud
+repository, and the V8 contract, diagnosis and expiry coverage written for the local release.
+"""
 import base64
 import os
 import tempfile
@@ -13,6 +21,10 @@ from urllib.parse import urlencode
 
 import v7_local
 import v7_local_claude as lc
+import v7_local_claude as C  # the merged tests below use this name
+import v7_mcp_adapter as v7
+import v8_core as v8
+from pathlib import Path
 
 
 def http(port, method, path, body=None, headers=None):
@@ -269,9 +281,14 @@ class LocalClaudeTests(unittest.TestCase):
             self.assertEqual(http(port, "GET", "/", headers={"Host": "evil.example"})[0], 403)
             with self.fake("Fine."):
                 self.approve_and_wait(p)
-            with open(audit, encoding="utf-8") as f:
-                text = f.read()
-            events = [json.loads(line)["event"] for line in text.splitlines()]
+            # The worker updates the review, then appends to the log outside the lock,
+            # so a caller can see "done" before the line lands. Wait for the line.
+            for _ in range(100):
+                text = Path(audit).read_text(encoding="utf-8")
+                events = [json.loads(line)["event"] for line in text.splitlines()]
+                if len(events) >= 3:
+                    break
+                time.sleep(0.02)
             self.assertEqual(events, ["prepared", "approved", "done"])
             for secret in ("Secret question", "300,45", "Fine.", p["review_ref"]):
                 self.assertNotIn(secret, text)
@@ -282,6 +299,211 @@ class LocalClaudeTests(unittest.TestCase):
         for _ in range(lc.MAX_OPEN):
             self.assertFalse(self.call("v7_local_claude_prepare", transfer_ref=ref)[0])
         self.assertTrue(self.call("v7_local_claude_prepare", transfer_ref=ref)[0])
+
+
+
+CSV = b"amount,vat\n100.00,15.00\n200.00,30.00\n300.50,45.08\n99.50,14.92\n"
+AMOUNT = "700.00"
+VAT = "105.00"
+
+
+STAGED = []
+
+
+def stage(raw=CSV):
+    """Put verified synthetic bytes into staging and return the transfer reference.
+
+    Staging holds 8 transfers at most, so every test releases what it stages.
+    """
+    sha = hashlib.sha256(raw).hexdigest()
+    ref = v7.v7_upload_start(len(raw), sha, True)["transfer_ref"]
+    STAGED.append(ref)
+    v7.v7_upload_chunk(ref, 0, base64.b64encode(raw).decode(), sha)
+    assert v7.v7_verify_transfer(ref)["verified"]
+    return ref
+
+
+def release_staged():
+    """Empty staging, including what the reviews themselves staged.
+
+    Collecting a review result stages its verification report, which these
+    tests never asked for and so never recorded in STAGED. Staging holds 8
+    transfers at most for the whole process, so a report left behind takes a
+    slot from whatever module runs next.
+    """
+    while STAGED:
+        try:
+            v7.v7_release_transfer(STAGED.pop())
+        except ValueError:
+            pass
+    for ref in list(v7.STATE):
+        try:
+            v7.v7_release_transfer(ref)
+        except ValueError:
+            pass
+
+
+class ReviewTestCase(unittest.TestCase):
+    """Each test gets an empty review table and a fresh loopback approval page."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.server = C.start_approval_server(0)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        C.STATE.clear()
+        release_staged()
+        self.addCleanup(release_staged)
+        self.addCleanup(C.STATE.clear)
+
+    def reply(self, text):
+        """Answer the next approved review with this text instead of calling Claude."""
+        patcher = patch.dict(C.RUNNER, {"run": lambda prompt: text})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def approve(self, ref):
+        C.approve(ref, C.STATE[ref]["csrf"], C.STATE[ref]["sha"])
+        for _ in range(100):
+            if C.STATE[ref]["status"] != "running":
+                return
+            time.sleep(0.05)
+        self.fail("the review never left the running state")
+
+class DiagnosisTests(unittest.TestCase):
+    def test_diagnosis_reports_a_missing_cli_without_calling_a_provider(self):
+        missing = Path(tempfile.gettempdir()) / "ask-claude-no-such-cli" / "claude.exe"
+        with patch.object(C, "cli_path", return_value=missing), \
+                patch.object(C.subprocess, "run") as run:
+            report = C.diagnose_claude()
+        self.assertFalse(report["ready"])
+        self.assertEqual(report["code"], "CLI_NOT_INSTALLED")
+        self.assertFalse(report["provider_attempted"])
+        run.assert_not_called()
+
+    def test_diagnosis_survives_a_broken_profile(self):
+        with patch.object(C, "cli_path", side_effect=ValueError("No user profile")):
+            report = C.diagnose_claude()
+        self.assertFalse(report["ready"])
+        self.assertEqual(report["code"], "CLI_PREFLIGHT_FAILED")
+        self.assertFalse(report["provider_attempted"])
+
+class V8ContractTests(ReviewTestCase):
+    """The common V8 contract on top of the same owner approval."""
+
+    def setUp(self):
+        super().setUp()
+        v7_local.LOCAL_CLAUDE["enabled"] = True
+        self.addCleanup(v7_local.LOCAL_CLAUDE.update, {"enabled": False})
+        v7_local.V8_MANAGER.jobs.clear()
+        self.addCleanup(v7_local.V8_MANAGER.jobs.clear)
+
+    def prepare(self, request_id="test-request-1", totals=None, ref=None):
+        self.transfer = ref or stage()
+        return v7_local.V8_MANAGER.prepare(self.transfer, totals or {"amount": AMOUNT, "vat": VAT}, request_id)
+
+    def test_the_prompt_never_carries_the_callers_totals(self):
+        staged = self.prepare()
+        prompt = C.STATE[staged["review_ref"]]["prompt"]
+        self.assertNotIn(AMOUNT, prompt)
+        self.assertNotIn(VAT, prompt)
+        self.assertIn("Buckets:", prompt)
+        self.assertEqual(staged["input_kind"], "synthetic_aggregate_buckets")
+        self.assertFalse(staged["external_sent"])
+        self.assertEqual(staged["chatgpt_commitment"], v8.sha({"amount": AMOUNT, "vat": VAT}))
+
+    def test_the_same_request_id_and_data_replays_the_same_preview(self):
+        first = self.prepare()
+        self.assertFalse(first["replayed"])
+        again = v7_local.V8_MANAGER.prepare(self.transfer, {"amount": AMOUNT, "vat": VAT}, "test-request-1")
+        self.assertTrue(again["replayed"])
+        self.assertEqual(again["review_ref"], first["review_ref"])
+        self.assertEqual(again["preview_sha256"], first["preview_sha256"])
+        # A replay stages no second review.
+        self.assertEqual(sum(1 for t in C.STATE.values() if t["kind"] == "totals"), 1)
+
+    def test_a_replay_after_a_result_reports_the_observed_state(self):
+        # A replay must not advertise the old approval link, and must not report
+        # "pending", once the caller has already collected a result.
+        self.reply(json.dumps({"amount": AMOUNT, "vat": VAT}))
+        staged = self.prepare()
+        self.approve(staged["review_ref"])
+        out = v7_local.V8_MANAGER.result("test-request-1", staged["review_ref"], staged["preview_sha256"])
+        self.assertEqual(out["status"], "completed")
+        again = v7_local.V8_MANAGER.prepare(self.transfer, {"amount": AMOUNT, "vat": VAT}, "test-request-1")
+        self.assertTrue(again["replayed"])
+        self.assertEqual(again["status"], "completed")
+        self.assertIsNone(again["approval_url"])
+        self.assertTrue(again["provider_attempted"])
+        self.assertGreaterEqual(again["expires_in"], 0)
+        self.assertLessEqual(again["expires_in"], v7_local.V8_MANAGER.TTL)
+
+    def test_a_reused_request_id_with_other_data_is_refused(self):
+        self.prepare()
+        with self.assertRaises(ValueError) as caught:
+            v7_local.V8_MANAGER.prepare(self.transfer, {"amount": "1.00", "vat": "0.15"}, "test-request-1")
+        self.assertIn("reused", str(caught.exception).lower())
+
+    def test_request_ids_are_validated(self):
+        ref = stage()
+        for bad in ("short", "x" * 81, "bad id", "bad/id", ""):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    v7_local.V8_MANAGER.prepare(ref, {"amount": AMOUNT, "vat": VAT}, bad)
+
+    def test_a_completed_review_yields_a_verified_report(self):
+        self.reply(json.dumps({"amount": AMOUNT, "vat": VAT}))
+        staged = self.prepare()
+        self.approve(staged["review_ref"])
+        out = v7_local.V8_MANAGER.result("test-request-1", staged["review_ref"], staged["preview_sha256"])
+        self.assertEqual(out["status"], "completed")
+        self.assertTrue(out["passed"])
+        self.assertTrue(out["all_three_checked"])
+        self.assertFalse(out["semantic_full_document_review"])
+        self.assertFalse(out["provider_automatic_retry"])
+        self.assertEqual(out["model_result_provenance"]["reference"], "deterministic_decimal_reader")
+        self.assertEqual(out["report_status"], "available")
+
+        report = out["report"]
+        body = b""
+        while len(body) < report["bytes"]:
+            chunk = v7.v7_download_chunk(report["transfer_ref"], len(body), 512)
+            piece = base64.b64decode(chunk["data_base64"])
+            self.assertEqual(hashlib.sha256(piece).hexdigest(), chunk["chunk_sha256"])
+            body += piece
+        self.assertEqual(hashlib.sha256(body).hexdigest(), report["sha256"])
+        self.assertEqual(json.loads(body)["verification"]["rows"]["amount"]["reference"], AMOUNT)
+
+    def test_a_wrong_preview_hash_is_refused(self):
+        staged = self.prepare()
+        with self.assertRaises(ValueError) as caught:
+            v7_local.V8_MANAGER.result("test-request-1", staged["review_ref"], "0" * 64)
+        self.assertIn("verification failed", str(caught.exception).lower())
+
+    def test_an_unknown_request_id_is_refused(self):
+        staged = self.prepare()
+        with self.assertRaises(ValueError):
+            v7_local.V8_MANAGER.result("no-such-request", staged["review_ref"], staged["preview_sha256"])
+
+    def test_preparation_is_refused_while_local_claude_is_off(self):
+        v7_local.LOCAL_CLAUDE["enabled"] = False
+        with self.assertRaises(ValueError) as caught:
+            self.prepare(request_id="disabled-request")
+        self.assertIn("disabled", str(caught.exception).lower())
+
+
+class ExpiryTests(ReviewTestCase):
+    def test_an_expired_review_is_gone(self):
+        staged = C.v7_local_claude_prepare(stage())
+        C.STATE[staged["review_ref"]]["expiry"] = time.monotonic() - 1
+        with self.assertRaises(ValueError) as caught:
+            C.v7_local_claude_result(staged["review_ref"], staged["preview_sha256"])
+        self.assertIn("expired", str(caught.exception).lower())
 
 
 if __name__ == "__main__":

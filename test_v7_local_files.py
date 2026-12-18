@@ -1,19 +1,34 @@
+"""Local reader tests: documents, media, bounds, the review path and the child text boundary.
+
+Synthetic bytes only. No network, no provider, no real user file.
+
+Merged from two suites: the document, media and file-review coverage written for the
+cloud repository, and the bounds, fact-flattening and UTF-8 boundary coverage written
+for the local release.
+"""
 import base64
 import hashlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
+import sys
 import threading
 import unittest
 import wave
 import zipfile
+from pathlib import Path
 from unittest.mock import patch
 
 import v7_local
 import v7_local_claude as lc
 import v7_local_files as lf
+import v7_local_files as L  # the merged tests below use this name
 import v7_mcp_adapter as v7
 from test_v7_local_claude import http
+
+ARABIC = "اجمالي الفاتورة ١٣٧٠ ريال"
 
 
 def zfile(parts):
@@ -146,6 +161,16 @@ class LocalFilesTests(unittest.TestCase):
             self.assertIn(ext, caps["native_formats"])
         self.assertEqual(caps["external_provider_calls"], 0)
 
+    def test_media_readiness_needs_explicit_opt_in(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("V7_LOCAL_OFFLINE_MEDIA", None)
+            ready = L.offline_media_readiness()
+        self.assertFalse(ready["media_enabled"])
+        self.assertFalse(ready["ocr_prerequisites_present"])
+        self.assertFalse(ready["pdf_ocr_prerequisites_present"])
+        self.assertFalse(ready["speech_prerequisites_present"])
+        self.assertTrue(ready["asset_hashes_verified_on_use"])
+
 
 class LocalClaudeFileTests(unittest.TestCase):
     def setUp(self):
@@ -242,6 +267,72 @@ class LocalClaudeFileTests(unittest.TestCase):
         body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         names = {t["name"] for t in json.loads(http(self.mcp.server_port, "POST", "/mcp", body, {"Content-Type": "application/json"})[1])["result"]["tools"]}
         self.assertTrue({"v7_local_claude_file", "v7_download_chunk", "v7_analyze_file"} <= names)
+
+
+
+class FactTests(unittest.TestCase):
+    def test_facts_are_flat_scalars_and_bounded(self):
+        result = L.run_worker("json", json.dumps({"k": list(range(50))}).encode())
+        facts = L.facts(result)
+        self.assertLessEqual(len(facts), 24)
+        for key, value in facts.items():
+            self.assertIsInstance(key, str)
+            self.assertIsInstance(value, str, f"{key} is not a flat string")
+
+
+class ChildTextBoundaryTests(unittest.TestCase):
+    """Regression: the reader runs in a child process and its reply must stay UTF-8.
+
+    Writing the reply in text mode encoded it with the console code page, so on an
+    Arabic Windows (cp1256) the parent's UTF-8 decode failed on the first Arabic byte
+    and the sanitizer reported it as a bad request. The reply is written as bytes now.
+    """
+
+    def child(self, ext, raw, encoding):
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
+        env["PYTHONIOENCODING"] = encoding
+        return subprocess.run([sys.executable, "-I", str(Path(L.__file__).resolve()), ext, ""],
+                              input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=env, timeout=L.WORKER_SECONDS, check=True).stdout
+
+    def test_reply_is_utf8_whatever_the_console_encoding_is(self):
+        raw = json.dumps({"label": ARABIC}, ensure_ascii=False).encode()
+        for encoding in ("utf-8", "cp1256", "cp1252"):
+            with self.subTest(encoding=encoding):
+                out = self.child("json", raw, encoding)
+                parsed = json.loads(out.decode("utf-8"))
+                self.assertEqual(parsed["bytes"], len(raw))
+                self.assertIn(ARABIC, parsed["analysis"]["excerpt"])
+
+    def test_parent_round_trip_keeps_non_ascii_text(self):
+        raw = json.dumps({"label": ARABIC}, ensure_ascii=False).encode()
+        result = L.run_worker("json", raw)
+        self.assertIn(ARABIC, result["analysis"]["excerpt"])
+
+    def test_unreadable_reply_is_a_named_parser_rejection(self):
+        with patch.object(L.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, stdout=b"\xc7\xd1\xc8\xed", stderr=b"")
+            with self.assertRaises(ValueError) as caught:
+                L.run_worker("json", b"{}")
+        self.assertIn("reader", str(caught.exception))
+
+
+class LimitTests(unittest.TestCase):
+    def test_child_refuses_an_oversized_payload(self):
+        env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP") if k in os.environ}
+        done = subprocess.run([sys.executable, "-I", str(Path(L.__file__).resolve()), "json", ""],
+                              input=b"0" * (L.MAX_LOCAL_BYTES + 1), stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, env=env, timeout=L.WORKER_SECONDS, check=False)
+        self.assertEqual(done.returncode, 2)
+
+    def test_one_reader_at_a_time(self):
+        self.assertTrue(L.SLOT.acquire(blocking=False))
+        try:
+            with self.assertRaises(ValueError) as caught:
+                L.run_worker("json", b"{}")
+            self.assertIn("busy", str(caught.exception).lower())
+        finally:
+            L.SLOT.release()
 
 
 if __name__ == "__main__":

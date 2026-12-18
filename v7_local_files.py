@@ -261,10 +261,12 @@ def _main():
     if not FORMAT.fullmatch(ext) or not 0 < len(raw) <= MAX_LOCAL_BYTES:
         sys.exit(2)
     try:
-        out = json.dumps(worker(ext, raw, probe), ensure_ascii=False, default=str)
+        out = json.dumps(worker(ext, raw, probe), ensure_ascii=False, default=str).encode("utf-8")
     except Exception:  # any parser failure is a plain rejection, never a traceback
         sys.exit(3)
-    sys.stdout.write(out)
+    # Write bytes. Text mode would encode Arabic and other non-ASCII through the
+    # console code page (cp1256 on an Arabic Windows), which the parent cannot decode.
+    sys.stdout.buffer.write(out)
 
 
 # ---- parent side (runs in the V7 server) ----
@@ -294,7 +296,10 @@ def run_worker(ext, raw):
                               timeout=WORKER_SECONDS, check=False)
         if done.returncode or len(done.stdout) > MAX_OUTPUT:
             raise ValueError(f"The {ext} file could not be read, or it exceeds the reader's limits")
-        return json.loads(done.stdout)
+        try:
+            return json.loads(done.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise ValueError(f"The {ext} reader returned an unreadable reply") from None
     except subprocess.TimeoutExpired:
         raise ValueError("File reading timed out") from None
     finally:

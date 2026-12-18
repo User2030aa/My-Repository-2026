@@ -113,13 +113,28 @@ class Handler(BaseHTTPRequestHandler):
             body=json.dumps({"status":"ready","version":VERSION,"provider_enabled":LOCAL_CLAUDE["enabled"],"runtime_instance":v8.BOOT,"contract":v8.CONTRACT}).encode()
             self.send_response(200);self.send_header("Content-Type","application/json");self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
         else:self.send_error(404)
+    def drain(self):
+        """Read a refused request's body before answering.
+
+        Closing a socket that still holds unread bytes makes Windows reset the
+        connection, so the caller sees a dropped connection instead of the
+        refusal. A chunked body has no declared length, so it is left unread.
+        """
+        if self.headers.get("Transfer-Encoding"): return
+        try:
+            size=int(self.headers.get("Content-Length","0"))
+        except ValueError:
+            return
+        if 0<size<=MAX_BODY:
+            try: self.rfile.read(size)
+            except OSError: pass
     def do_POST(self):
         if not self.local_host() or self.headers.get("Origin"):
-            self.send_error(403);return
+            self.drain();self.send_error(403);return
         if self.path!="/mcp":
-            self.send_error(404);return
+            self.drain();self.send_error(404);return
         if self.headers.get_content_type()!="application/json" or self.headers.get("Transfer-Encoding"):
-            self.send_error(415);return
+            self.drain();self.send_error(415);return
         try:
             size=int(self.headers.get("Content-Length","0"))
             if not 0<size<=MAX_BODY: raise ValueError()
