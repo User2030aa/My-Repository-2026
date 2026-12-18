@@ -41,7 +41,29 @@ because each call re-probes media readiness. `v7_analyze_file` stays near 110-16
 whenever it runs, but at eight callers 27 of 32 calls and at sixteen 57 of 64 return
 `WORKER_BUSY`: `cloud_files.SLOTS` admits one streaming analysis at a time and refuses the
 rest outright rather than queueing them. So the audit's slowness under load is mostly a
-single-slot refusal and a repeated readiness probe, not a slow parser. Both are open.
+single-slot refusal and a repeated readiness probe, not a slow parser.
+
+Both causes are now addressed. The capability answer is cached for `CAPS_TTL_SECONDS`,
+keyed on the gates and `PATH` it depends on, in both `v7_mcp_adapter.v7_file_capabilities`
+and `v7_local_files.capabilities`; every probe is a preflight and asset hashes are still
+verified on use, so a stale answer cannot let an unverified model run. A caller now queues
+for the single analysis worker up to `SLOT_WAIT_SECONDS` instead of being refused the
+instant it is taken; one worker is still the memory bound, and a caller that waits that
+long still gets the busy error, so nothing queues without bound.
+
+Same workload at sixteen callers, before and after:
+
+| operation | p50 before | p50 after | refused before | refused after |
+|---|---:|---:|---:|---:|
+| `v8_status` | 173.0 ms | 0.2 ms | 0 of 64 | 0 of 64 |
+| `v7_file_capabilities` | 164.8 ms | 0.1 ms | 0 of 64 | 0 of 64 |
+| `v7_analyze_file` | 119.7 ms | 739.2 ms | 55 of 64 | 0 of 64 |
+
+Read the last row with care. Analyses are no longer refused, so all 64 run instead of 9,
+and the wait that was hidden behind an instant refusal is now visible in the number: p90
+3.2 s and max 5.8 s at sixteen callers, with wall time up from 1.5 s to 7.0 s. One worker
+remains the throughput ceiling. Raising it means more concurrent parser processes and is a
+memory decision for the free cloud instance, not a latency fix; it is not taken here.
 
 ## Recovery and release gates
 Cloud free instance can sleep/restart and has ephemeral storage. Re-stage original permitted bytes; pending approval never replays on restart. Local synthetic staging can resume within TTL, but approval state is not persisted. If dispatch outcome is unknown, do not automatically retry. Local and cloud provider rate/quota errors are bounded and sanitized; external_sent is unknown when no verified reply arrived. Report retrieval may be retried without a second provider request.

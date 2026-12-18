@@ -14,6 +14,7 @@ No file leaves this computer here; Claude only sees a file through an owner-appr
 review in v7_local_claude.
 """
 import base64
+import copy
 import hashlib
 import io
 import json
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -59,6 +61,13 @@ SIGNATURES = [
     (b"SQLite format 3\x00", "sqlite database"), (b"BM", "bmp"), (b"RIFF", "riff container"),
 ]
 SLOT = threading.BoundedSemaphore(1)
+# Longest a caller waits for the single reader before it gives up. A literal here for
+# the same reason as MAX_LOCAL_BYTES: this file is also the `python -I` child.
+SLOT_WAIT_SECONDS = 10.0
+# Capability answers are cached this long; see capabilities() for why.
+CAPS_TTL_SECONDS = 5.0
+_CAPS = {}
+_CAPS_LOCK = threading.Lock()
 
 
 def ffprobe_path():
@@ -290,7 +299,10 @@ def parser_for(ext):
 
 
 def run_worker(ext, raw):
-    if not SLOT.acquire(blocking=False):
+    # Queue for the single reader instead of refusing the instant it is taken. The limit
+    # of one child process stays; only the instant refusal goes. A caller that waits out
+    # SLOT_WAIT_SECONDS still gets the busy error, so nothing is queued without bound.
+    if not SLOT.acquire(timeout=SLOT_WAIT_SECONDS):
         raise ValueError("File reader busy; try again in a moment")
     try:
         env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LANG") if k in os.environ}
@@ -383,7 +395,38 @@ def local_analyze(transfer_ref, format):
     return result
 
 
+def reset_capability_cache():
+    """Forget the cached capability answer. For tests that change what it probes."""
+    with _CAPS_LOCK:
+        _CAPS.clear()
+
+
+def _capability_key():
+    """Everything the answer depends on that a caller can change at runtime."""
+    return (os.getenv("V7_LOCAL_OFFLINE_MEDIA"), os.getenv("CLOUD_MEDIA_PREVIEW"),
+            os.getenv("CLOUD_V7_EXCHANGE"), os.getenv("PATH"))
+
+
 def capabilities():
+    """Cached for CAPS_TTL_SECONDS. Building this answer walks PATH looking for ffprobe
+    and asks the import system about eight modules, which measured about 21 ms per call
+    and roughly 160 ms once sixteen callers contended for the import lock. Every probe
+    is a preflight: asset hashes are still verified on use, so a stale answer cannot let
+    an unverified model run. A change in what is installed shows up within the TTL."""
+    key = _capability_key()
+    now = time.monotonic()
+    with _CAPS_LOCK:
+        cached = _CAPS.get(key)
+        if cached is not None and cached[0] > now:
+            return copy.deepcopy(cached[1])
+    answer = _capabilities_uncached()
+    with _CAPS_LOCK:
+        _CAPS.clear()  # only the current key is worth keeping
+        _CAPS[key] = (now + CAPS_TTL_SECONDS, answer)
+    return copy.deepcopy(answer)
+
+
+def _capabilities_uncached():
     v7 = _v7()
     base = v7.v7_file_capabilities()
     base.update(worker_mode="windows_local_documents", native_formats=local_formats(),
