@@ -213,6 +213,23 @@ class V8Tests(unittest.TestCase):
         for message,code in cases.items():
             self.assertEqual(v7.safe_tool_error(ValueError(message))["error_code"],code,message)
 
+    def test_both_runtimes_share_one_analysis_ceiling(self):
+        """v7_local_files keeps a literal because its child runs under python -I,
+        so this test is what stops the two ceilings from drifting apart."""
+        import cloud_files
+        from v7_local_files import MAX_LOCAL_BYTES
+        self.assertEqual(core.ANALYSIS_MAX_BYTES,10*1024*1024)
+        self.assertEqual(cloud_files.MAX_BYTES,core.ANALYSIS_MAX_BYTES)
+        self.assertEqual(MAX_LOCAL_BYTES,core.ANALYSIS_MAX_BYTES)
+        for app in (local,cloud):
+            status=self.get(app,"v8_status")
+            self.assertEqual(status["analysis_byte_ceiling"],core.ANALYSIS_MAX_BYTES)
+            effective=status["max_analysis_bytes"]
+            self.assertLessEqual(effective,core.ANALYSIS_MAX_BYTES)
+            # A runtime whose gates admit less than the ceiling must say so.
+            self.assertEqual(status["analysis_limit_below_ceiling"],
+                             isinstance(effective,int) and 0<effective<core.ANALYSIS_MAX_BYTES)
+
     def test_contract_publishes_the_review_row_bounds(self):
         for app in (local,cloud):
             status=self.get(app,"v8_status")

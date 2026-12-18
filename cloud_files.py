@@ -23,7 +23,8 @@ def scoped(result,scope):
     result["data_scope"]=scope
     return result
 def upload_limit(): return (10 if large_enabled() else 5 if media_enabled() else 1)*1024*1024
-MAX_BYTES=10*1024*1024 # absolute upper bound; upload_limit applies the feature gate
+from v8_core import ANALYSIS_MAX_BYTES
+MAX_BYTES=ANALYSIS_MAX_BYTES # shared ceiling; upload_limit applies this runtime's feature gate
 MAX_INLINE=96*1024
 MAX_ZIP_BYTES=8*1024*1024
 MAX_TEXT=2500

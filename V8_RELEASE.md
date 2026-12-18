@@ -19,6 +19,7 @@ Keep v7_status as a compatibility check, then refresh the MCP developer connecto
 - v8_download_chunk: verified synthetic report, chunk and file SHA-256. Report absence is explicit.
 - Streaming CSV and TSV accept a quoted field spanning physical lines; `quoted_multiline_records` in the capabilities says so. A single logical record stays bounded by `max_record_characters`.
 - A tool error names its cause: `INVALID_FILE_FORMAT`, `MINIMUM_ROWS_REQUIRED`, `REQUEST_ID_CONFLICT`, `PROVIDER_NOT_CONFIGURED` and `LIMIT_EXCEEDED` are distinct; a bounded-reader limit is no longer reported as a rejected request, and malformed content is no longer reported as a size limit.
+- Both runtimes share one analysis ceiling, `v8_core.ANALYSIS_MAX_BYTES`, reported as `analysis_byte_ceiling`. A runtime's own feature gates may admit less: `max_analysis_bytes` is the effective limit and `analysis_limit_below_ceiling` says when the two differ, so the gap is reported rather than discovered by a failed call. Cloud still starts at 1 MiB until the media and large-upload gates are approved. Format coverage is not yet equal: ZIP listing and XLSM run locally only, which the cloud limitation list excludes on purpose.
 Both runtimes use the same V8 schemas and report structure. The new common review is **aggregate arithmetic**, not an independent semantic reading of every file format. Existing V7 local file reviews remain available. Actual provider success requires new owner-approved operational testing; simulated tests are not real Claude results.
 
 ## Recovery and release gates

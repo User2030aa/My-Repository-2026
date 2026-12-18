@@ -13,6 +13,10 @@ import time
 from collections import Counter
 from http.server import ThreadingHTTPServer
 
+# One analysis ceiling for both runtimes, so neither can drift from the other.
+# A runtime's own feature gates may still admit less than this; the contract
+# reports the ceiling and the effective limit separately.
+ANALYSIS_MAX_BYTES = 10 * 1024 * 1024
 VERSION = "8.0.0-rc.1"
 LOCAL_VERSION = "8.0.0-local-rc.1"
 CONTRACT = "ask-claude-v8.1"
@@ -94,6 +98,11 @@ def contract(runtime, provider_enabled, staging, caps):
             "staging":staging,"native_formats":sorted(caps.get("native_formats",{})),
             "streaming_formats":caps.get("streaming_formats",[]),
             "max_analysis_bytes":caps.get("max_analysis_bytes"),
+            "analysis_byte_ceiling":ANALYSIS_MAX_BYTES,
+            # True when this runtime's own gates admit less than the shared ceiling,
+            # so a caller sees the gap instead of inferring it from a failed call.
+            "analysis_limit_below_ceiling":isinstance(caps.get("max_analysis_bytes"),int)
+                and 0<caps["max_analysis_bytes"]<ANALYSIS_MAX_BYTES,
             "review_row_bounds":caps.get("review_row_bounds"),
             "quoted_multiline_records":caps.get("streaming_table_limits",{}).get("quoted_multiline_records"),
             "media_readiness":caps.get("media_readiness",{}),
