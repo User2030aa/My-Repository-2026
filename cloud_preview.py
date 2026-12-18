@@ -72,7 +72,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404, "Not found", "text/plain"); return
         if not self.authorized(): return
         ref = self.path.removeprefix("/private-review/")
-        if not ref or "/" in ref or "?" in ref:
+        if not ref or "/" in ref:
             self.send_page(404, "Not found", "text/plain"); return
         try:
             if submit:
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404,"Not found","text/plain");return
         if not self.authorized():return
         ref=self.path.removeprefix("/file-upload/")
-        if not ref or "/" in ref or "?" in ref: self.send_page(404,"Not found","text/plain");return
+        if not ref or "/" in ref: self.send_page(404,"Not found","text/plain");return
         try:
             csrf=cloud_files.pending(ref)
             scope=cloud_files.upload_scope(ref)
@@ -121,7 +121,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(404,"Not found","text/plain");return
         if not self.authorized():return
         parts=self.path.removeprefix("/private-report/").split("/")
-        if not 1<=len(parts)<=2 or not parts[0] or "?" in self.path:
+        if not 1<=len(parts)<=2 or not parts[0]:
             self.send_page(404,"Not found","text/plain");return
         try:
             report=cloud_private.export_report(parts[0])
@@ -145,7 +145,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length",str(len(data)));self.end_headers();self.wfile.write(data)
         except (KeyError,ValueError,TypeError,UnicodeError):
             self.send_page(400,"Invalid or expired report","text/plain")
+    def _strip_query(self):
+        """Route on the path alone. No GET route here reads a query parameter, and a
+        client that renders the approval link may append its own: ChatGPT adds
+        utm_source, which the ref checks below used to reject as a 404."""
+        self.path = self.path.split("?", 1)[0]
+
     def do_GET(self):
+        self._strip_query()
         if self.path.startswith("/private-report/"):
             self.private_report();return
         if self.path.startswith("/file-upload/"):
@@ -242,6 +249,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         global LAST_CALL
+        self._strip_query()
         if self.path.startswith("/file-upload/"):
             self.file_upload(submit=True);return
         if self.path.startswith("/private-review/"):
