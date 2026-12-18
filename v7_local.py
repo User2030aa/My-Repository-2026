@@ -56,9 +56,13 @@ V8_CALLS={"v8_status":v8_status,"v8_diagnostics":v8.diagnostics,"v8_prepare_revi
           "v8_question_result":V8_QUESTIONS.result,"v8_verify_balance_tree":v8.verify_balance_tree,
           "v8_verify_arithmetic":v8.verify_arithmetic,"v8_download_chunk":v7.v7_download_chunk}
 def tools():
-    return LOCAL_TOOLS+V8_TOOLS+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
+    # The gate is read per call, not at import, so turning it on or off takes effect
+    # without a restart and a test can toggle it.
+    return LOCAL_TOOLS+v8.gate_question_tools(V8_TOOLS)+(v7_local_claude.TOOLS if LOCAL_CLAUDE["enabled"] else [])
 
 def calls():
+    # Wired even while the gate is off, so a caller that tries anyway gets
+    # QUESTIONS_NOT_ENABLED from the manager instead of an unknown-tool error.
     return {**LOCAL_CALLS,**V8_CALLS,**(v7_local_claude.CALLS if LOCAL_CLAUDE["enabled"] else {})}
 
 def rpc(message):

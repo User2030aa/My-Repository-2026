@@ -64,7 +64,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(f.upload(ref,csrf,"multipart/form-data; boundary=xyz",body)["status"],"completed")
         self.assertEqual(f.result(ref)["result"]["analysis"]["excerpt"],"SYNTHETIC ONLY")
         with self.assertRaises(ValueError):f.upload(ref,csrf,"multipart/form-data; boundary=xyz",body)
-        with patch.object(p,"ask_claude",return_value={"external_sent":False}) as ask:
+        with patch.object(p,"stage_question",return_value={"external_sent":False}) as ask:
             p.file_preview_claude(ref)
             prompt,flag=ask.call_args.args;self.assertTrue(flag);self.assertNotIn("SYNTHETIC ONLY",prompt);self.assertNotIn("excerpt",prompt);self.assertNotIn("sha256",prompt)
         self.assertNotIn("raw",f.STATE[ref])
@@ -72,7 +72,7 @@ class FileTests(unittest.TestCase):
         data=base64.b64encode(b"Public domain fixture, no private information").decode()
         with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"disabled"}):
             with self.assertRaises(ValueError):f.inline("txt",data,False,True)
-        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"approved"}),patch.object(p,"ask_claude") as send:
+        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"approved"}),patch.object(p,"stage_question") as send:
             for synthetic,public in [(False,False),(True,True)]:
                 with self.assertRaises(ValueError):f.inline("txt",data,synthetic,public)
             r=f.inline("txt",data,False,True);self.assertEqual(r["data_scope"],"public_nonconfidential");self.assertFalse(r["synthetic_only"])
@@ -90,9 +90,10 @@ class FileTests(unittest.TestCase):
         req={"jsonrpc":"2.0","id":1,"method":"tools/list"}
         call={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"file_capabilities","arguments":{}}}
         with patch.dict(os.environ,{"CLOUD_FILE_PREVIEW":"disabled"}):
-            self.assertEqual(len(p.rpc(req)["result"]["tools"]),16);self.assertTrue(p.rpc(call)["result"]["isError"])
+            # 15, not 16: ask_claude needs V8_STANDALONE_QUESTIONS; see test_v8_core.
+            self.assertEqual(len(p.rpc(req)["result"]["tools"]),15);self.assertTrue(p.rpc(call)["result"]["isError"])
         with patch.dict(os.environ,{"CLOUD_FILE_PREVIEW":"approved"}):
-            self.assertEqual(len(p.rpc(req)["result"]["tools"]),21);self.assertFalse(p.rpc(call)["result"]["isError"])
+            self.assertEqual(len(p.rpc(req)["result"]["tools"]),20);self.assertFalse(p.rpc(call)["result"]["isError"])
         from cloud_tools import rpc
         self.assertEqual(len(rpc(req)["result"]["tools"]),9);self.assertIn("error",rpc(call))
     def test_upload_browser_auth_and_flag(self):

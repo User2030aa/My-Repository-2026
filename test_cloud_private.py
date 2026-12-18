@@ -12,7 +12,7 @@ class PrivateTests(unittest.TestCase):
   r=self.task()
   return p.prepare_round(r["report_ref"],json.dumps({"P1_amount":{"net":"5","absolute":"15","unequal":2},"P1_vat":{"net":"0.75","absolute":"2.25","unequal":2}}))
  def test_count(self):
-  self.assertEqual(len(p.TOOLS),16)
+  self.assertEqual(len(p.TOOLS),16)  # the built list; ask_claude is filtered at tools/list
   from cloud_tools import rpc
   self.assertEqual(len(rpc({"jsonrpc":"2.0","id":1,"method":"tools/list"})["result"]["tools"]),9)
  def test_blind(self):
@@ -109,7 +109,8 @@ class PrivateTests(unittest.TestCase):
      response=conn.getresponse()
      self.assertEqual(response.status,expected)
      result=response.read()
-     if expected==200: self.assertEqual(len(json.loads(result)["result"]["tools"]),16)
+     # One fewer than p.TOOLS: ask_claude is hidden until the owner opts in.
+     if expected==200: self.assertEqual(len(json.loads(result)["result"]["tools"]),15)
     finally:conn.close()
   finally:s.shutdown();s.server_close()
  def test_loopback(self):

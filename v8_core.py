@@ -17,6 +17,37 @@ from http.server import ThreadingHTTPServer
 # A runtime's own feature gates may still admit less than this; the contract
 # reports the ceiling and the effective limit separately.
 ANALYSIS_MAX_BYTES = 10 * 1024 * 1024
+
+# One answer ceiling for both runtimes, in characters, applied in QuestionManager.result.
+# It is applied there and not in either backend because that is the last place the answer's
+# original length is known: a backend that truncated first would report a cut answer as
+# whole. The cloud also caps provider output tokens, a different unit, so this character
+# ceiling is what makes the two runtimes agree, and it is what the contract publishes.
+ANSWER_MAX_CHARACTERS = 8000
+
+# Free text to the provider is off unless the owner turns it on. The numeric review bounds
+# the shape of what can be sent, two numeric columns in two aggregate buckets, which is not
+# the same as keeping private data out: an amount can itself be confidential, and at the
+# two-row floor a bucket holds a single source row. This path bounds nothing but length,
+# and the non-confidential attestation is the caller's own word about its own text, not a
+# check any runtime makes. Both rest on the owner's review; only this one has no shape
+# limit behind it, so it is a separate opt-in, like CLOUD_V7_PUBLIC_STAGING, rather than
+# part of the base contract. Approval gates every send; this gate decides if the tool exists.
+QUESTION_GATE = "V8_STANDALONE_QUESTIONS"
+# ask_claude is the cloud's own older name for the same caller-supplied free text, so the
+# gate has to cover it too; gating only the v8_* names left the path open on the cloud.
+QUESTION_TOOLS = ("v8_prepare_question", "v8_question_result", "ask_claude")
+
+def questions_enabled():
+    return os.getenv(QUESTION_GATE) == "approved"
+
+def gate_question_tools(tools):
+    """The question tools, dropped unless the owner opted in. Discovery only: refusal
+    lives in QuestionManager, which checks the same gate however it is wired."""
+    if questions_enabled():
+        return list(tools)
+    return [t for t in tools if t["name"] not in QUESTION_TOOLS]
+
 VERSION = "8.0.0-rc.1"
 LOCAL_VERSION = "8.0.0-local-rc.1"
 CONTRACT = "ask-claude-v8.1"
@@ -94,7 +125,14 @@ def contract(runtime, provider_enabled, staging, caps):
             "scope":"synthetic numeric review; separately attested non-confidential standalone questions; no private data or raw file dispatch",
             "deterministic_verifiers":["balance_scale_decision_tree","exact_rational_equalities"],
             "verification_policy":"Free-text answers are unverified; only explicit supported structured claims can be independently tested.",
-            "standalone_questions":{"enabled":bool(provider_enabled),"max_characters":1000,"requires_public_nonconfidential_attestation":True,"approval_required":True},
+            "standalone_questions":{"enabled":bool(provider_enabled) and questions_enabled(),
+                "owner_opt_in_required":True,"owner_opt_in_variable":QUESTION_GATE,
+                "owner_opt_in_granted":questions_enabled(),"max_characters":1000,
+                "max_answer_characters":ANSWER_MAX_CHARACTERS,
+                "requires_public_nonconfidential_attestation":True,"approval_required":True,
+                # The caller attests about its own text. State it, so no reader takes the
+                # flag for a content check the runtime performed.
+                "attestation_is_caller_declared":True,"content_classification_performed":False},
             "staging":staging,"native_formats":sorted(caps.get("native_formats",{})),
             "streaming_formats":caps.get("streaming_formats",[]),
             "max_analysis_bytes":caps.get("max_analysis_bytes"),
@@ -225,18 +263,24 @@ class QuestionManager:
         for key,job in list(self.jobs.items()):
             if job["expires"]<=time.monotonic():self.jobs.pop(key,None)
     def prepare(self,question,public_nonconfidential,request_id):
+        # Checked here and not only in the tool list: the manager must refuse even if a
+        # runtime wires the call through without consulting the gate.
+        if not questions_enabled():
+            raise ValueError(f"Standalone questions are not enabled for this runtime; the owner must set {QUESTION_GATE}")
+        if not isinstance(request_id,str) or not 8<=len(request_id)<=80 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in request_id):
+            raise ValueError("Question request id rejected: 8 to 80 characters of letters, digits, underscore or hyphen")
         if public_nonconfidential is not True:
-            raise ValueError("Explicit non-confidential question attestation required")
+            raise ValueError("Question attestation required: the caller must declare the text non-confidential")
         if not isinstance(question,str) or not question.strip() or len(question)>1000:
-            raise ValueError("Standalone question must contain 1 to 1000 characters")
+            raise ValueError("Question length rejected: 1 to 1000 characters")
         try:
             raw=question.encode("utf-8")
         except UnicodeError:
-            raise ValueError("Invalid question encoding") from None
-        if len(raw)>4096 or any(ord(c)<32 and c not in "\n\r\t" for c in question):
-            raise ValueError("Invalid question text")
-        if not isinstance(request_id,str) or not 8<=len(request_id)<=80 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in request_id):
-            raise ValueError("Invalid question request id")
+            raise ValueError("Question text rejected: the text is not encodable as UTF-8") from None
+        if len(raw)>4096:
+            raise ValueError("Question length rejected: at most 4096 UTF-8 bytes")
+        if any(ord(c)<32 and c not in "\n\r\t" for c in question):
+            raise ValueError("Question text rejected: control characters are not allowed")
         identity=hashlib.sha256(raw).hexdigest()
         with self.lock:
             self._prune()
@@ -250,7 +294,7 @@ class QuestionManager:
                     if out["status"]!="pending":out["approval_url"]=None
                 out["expires_in"]=max(0,int(job["expires"]-time.monotonic()))
                 return out
-            if len(self.jobs)>=self.MAX:raise ValueError("Question quota exceeded")
+            if len(self.jobs)>=self.MAX:raise ValueError("Question quota exceeded")  # LIMIT_EXCEEDED
             p=self.prepare_backend(question)
             ref=p.get("review_ref",p.get("report_ref"))
             if not isinstance(ref,str) or p.get("preview_sha256")!=identity or p.get("external_sent") is not False:
@@ -262,8 +306,12 @@ class QuestionManager:
             self.jobs[request_id]={"identity":identity,"preview":out,"expires":time.monotonic()+self.TTL}
             return copy.deepcopy(out)
     def result(self,request_id,review_ref,preview_sha256):
+        if not questions_enabled():
+            raise ValueError(f"Standalone questions are not enabled for this runtime; the owner must set {QUESTION_GATE}")
         if not all(isinstance(x,str) for x in (request_id,review_ref,preview_sha256)):
             raise ValueError("Invalid question result arguments")
+        if not 8<=len(request_id)<=80 or not all(c.isascii() and (c.isalnum() or c in "_-") for c in request_id):
+            raise ValueError("Question request id rejected: 8 to 80 characters of letters, digits, underscore or hyphen")
         with self.lock:
             self._prune()
             job=self.jobs.get(request_id)
@@ -285,7 +333,12 @@ class QuestionManager:
                 if not isinstance(answer,str) or not answer.strip():
                     out.update(status="unverified",error_code="PROVIDER_NO_TEXT")
                 else:
-                    out.update(answer=answer,verification_status="unverified_free_text",model_result_provenance="owner_approved_"+self.runtime+"_provider_response")
+                    # One ceiling for both runtimes. The cloud also caps provider output
+                    # tokens, a different unit, so truncating here is what makes the two agree.
+                    out.update(answer=answer[:ANSWER_MAX_CHARACTERS],
+                               answer_truncated=len(answer)>ANSWER_MAX_CHARACTERS,
+                               answer_character_limit=ANSWER_MAX_CHARACTERS,
+                               verification_status="unverified_free_text",model_result_provenance="owner_approved_"+self.runtime+"_provider_response")
                 out["provider_attempted"]=True
             for key in ("error_code","retry_after_seconds","reason"):
                 if key in raw:out[key]=raw[key]

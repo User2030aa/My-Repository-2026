@@ -79,3 +79,46 @@ Stable 8.0.0 needs successful Windows/Linux CI, real tunnel checks, owner-approv
 - `v8_verify_balance_tree`: ideal balance-scale, one abnormal ball, unknown heavier/lighter; bounded 2–40 balls and 1–5 weighings. Submit nodes with path (empty root, L/E/R outcomes), equal disjoint left/right groups or terminal ball/heavier diagnosis or impossible=true. All branches explicit. Simulates every one of 2N physical scenarios and checks unreachable diagnoses. Reports counterexamples and claim SHA-256. A completed structured proof is accepted only when every scenario passes and no unreachable branch makes a false diagnosis.
 - `v8_verify_arithmetic`: exact equality of bounded rational expression trees, decimal-string constants plus add/sub/mul/div operations. Returns exact values and deltas; divide-by-zero, arbitrary code, floats, excessive depth/size are rejected.
 - Both tools run locally inside their chosen runtime, make no model calls, incur no additional API charges, and have matching schemas. Free-text standalone answers remain explicitly unverified. Caller must faithfully transcribe the model's claim into the supported structured form; the digest binds only that submitted structure, not the original prose. Unsupported domains, ambiguous wording, factual claims, and general mathematical proofs require different verifiers or human review; they must not be described as verified.
+
+## Free-text questions are off by default
+
+`v8_prepare_question` and `v8_question_result` send the caller's own text to the provider.
+They are behind `V8_STANDALONE_QUESTIONS=approved`, like `CLOUD_V7_PUBLIC_STAGING`, and are
+not part of the base contract.
+
+The reason is scope, not implementation. The numeric review bounds the shape of what can be
+sent, two numeric columns in two aggregate buckets. That is not the same as keeping private
+data out, and this note previously overstated it: an amount can itself be confidential, and
+at the two-row floor a bucket holds a single source row, so approving such a review shows
+Claude that row's own figures. Both paths rest on the owner's review. The difference is
+that the question path bounds nothing but length, and `public_nonconfidential` is the
+caller's declaration about its own text, not a classification the runtime performs. An
+audit of this path
+confirmed the send controls hold: nothing leaves before approval, the owner sees the exact
+text, `preview_sha256` binds that text to what is sent, the approval page escapes it under
+a strict content-security policy, the local CLI runs with tools and MCP servers disabled
+and a scrubbed environment, and the telemetry records codes rather than text. What it
+cannot do is tell whether the text should have been sent at all. So the owner decides once,
+per runtime, whether the tool exists.
+
+The contract states this rather than implying a check: `attestation_is_caller_declared` is
+true and `content_classification_performed` is false. With the gate off the two tools are
+absent from `tools/list`, and a caller that calls one anyway gets `QUESTIONS_NOT_ENABLED`
+naming the variable, not an unknown-tool error.
+
+Four refusals that used to collapse into one `REQUEST_REJECTED` now carry their own codes:
+`ATTESTATION_REQUIRED`, `QUESTION_LENGTH_REJECTED`, `QUESTION_TEXT_REJECTED` and
+`INVALID_REQUEST_ID`. This is the same split already made on the review path.
+
+Answers are capped at `ANSWER_MAX_CHARACTERS`, 8000, in both runtimes. The cap is applied
+in `QuestionManager.result` and not in either backend, because that is the last point where
+the answer's original length is known: a backend that truncated first would report a cut
+answer as whole, with `answer_truncated` false. `v7_local_claude.MAX_ANSWER` stays at 20000,
+since it also bounds V7 file analysis, which this gate has nothing to do with. The cloud
+bounds provider output tokens at 2048, a different unit, so the character cap is what makes
+the two runtimes agree, and it is the figure the contract publishes.
+
+`ask_claude`, the cloud's older name for the same caller-supplied free text, carries the
+same gate. Gating only the `v8_*` names would have left the path open on the cloud. Prompts
+the runtime builds from a numeric review go through `stage_question` and are not gated.
+

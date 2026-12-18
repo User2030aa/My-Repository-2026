@@ -107,6 +107,14 @@ def preview(ref,predictions_json):
         if "series" in task:result.update(batch=task["batch_index"]+1,batch_count=len(task["series"]))
         return result
 def ask_claude(prompt, synthetic):
+    # The public entry point for caller-supplied free text, so it carries the same gate as
+    # v8_prepare_question. _prepare_v8 calls stage_question instead: those prompts are
+    # built from a numeric review, not from caller text, and are not behind this gate.
+    if not v8.questions_enabled():
+        raise ValueError(f"Standalone questions are not enabled for this runtime; the owner must set {v8.QUESTION_GATE}")
+    return stage_question(prompt, synthetic)
+
+def stage_question(prompt, synthetic):
     if synthetic is not True or not isinstance(prompt,str) or not 1<=len(prompt)<=1000: raise ValueError("Standalone non-private question only")
     ref=create({"status":"pending","prompt":prompt,"sha":digest(prompt),"csrf":secrets.token_urlsafe(32)})
     return {"report_ref":ref,"preview_sha256":digest(prompt),"claude_preview":prompt,"approval_url":BASE+"/private-review/"+ref,"external_sent":False,"live_enabled":bool(LIVE and MODEL and KEY)}
@@ -115,7 +123,9 @@ def approval_page(ref):
         task=get(ref)
         return {k:task[k] for k in ("status","prompt","sha","csrf")}
 def provider_payload(model,prompt):
-    # Keep the existing hard output ceiling and the exact approved prompt.
+    # Keep the existing hard output ceiling and the exact approved prompt. This bounds
+    # output tokens; v8_core.ANSWER_MAX_CHARACTERS bounds the characters both runtimes
+    # hand back, which is the ceiling the contract publishes.
     payload={"model":model,"max_tokens":2048,"messages":[{"role":"user","content":prompt}]}
     # Only use settings documented for these model families. Newer default
     # thinking models can exhaust the output budget before producing text.
@@ -294,7 +304,7 @@ def file_analysis_result(file_ref): return cloud_files.result(file_ref)
 def file_analyze_inline(format,data_base64,synthetic,public_data=False): return cloud_files.inline(format,data_base64,synthetic,public_data)
 def file_preview_claude(file_ref):
     metrics=cloud_files.safe_metrics(file_ref)
-    return ask_claude("Synthetic document metadata only. Review these aggregate metrics for apparent limitations; do not infer document contents: "+json.dumps(metrics,sort_keys=True),True)
+    return stage_question("Synthetic document metadata only. Review these aggregate metrics for apparent limitations; do not infer document contents: "+json.dumps(metrics,sort_keys=True),True)
 FILE_CALLS={f.__name__:f for f in (file_capabilities,file_upload_start,file_analysis_result,file_analyze_inline,file_preview_claude)}
 FILE_TOOLS=[
     schema("file_capabilities","List synthetic file formats and limits; no external calls.",{},[]),
@@ -312,7 +322,7 @@ def v7_prepare_review(transfer_ref,chatgpt):
             "Return only a JSON object with amount and vat as decimal strings. Buckets: "
             +json.dumps(inputs["groups"],sort_keys=True))
     # Existing browser approval, credit gate, one-use hash and no-retry flow.
-    preview_result=ask_claude(prompt,True)
+    preview_result=stage_question(prompt,True)
     with LOCK:
         task=get(preview_result["report_ref"])
         task["v7_review"]={"reference":inputs["reference"],"chatgpt":predictions,
@@ -367,7 +377,7 @@ V7_REVIEW_TOOLS=[
 V7_REVIEW_TOOLS[1]["annotations"]["readOnlyHint"]=True
 def _prepare_v8(prompt,source):
     if not (LIVE and MODEL and KEY):raise ValueError("Cloud provider disabled; owner credit approval required")
-    return ask_claude(prompt,True)
+    return stage_question(prompt,True)
 def _result_v8(ref,sha):
     result=confirm(ref,sha)
     if result["status"]=="completed":
@@ -396,7 +406,7 @@ def rpc(message):
     if not isinstance(p,dict):return demo_rpc(message)
     if method=="tools/list":
         import copy
-        available=copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS+V7_REVIEW_TOOLS+V8_TOOLS if v7.enabled() else []))
+        available=v8.gate_question_tools(copy.deepcopy(TOOLS+(FILE_TOOLS if file_enabled() else [])+(v7.TOOLS+V7_REVIEW_TOOLS+V8_TOOLS if v7.enabled() else [])))
         if parity_enabled():
             for t in available:
                 if t["name"] in ("blind_inputs","preview_files"):

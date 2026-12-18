@@ -41,6 +41,9 @@ from v7_verification import reconcile
 TTL = 600
 MAX_FILE_BYTES = 16 * 1024
 MAX_QUESTION = 2000
+# The V7 ceiling, which also bounds file-analysis text. The V8 question path applies its
+# own, smaller ceiling in v8_core.QuestionManager.result, where the original length is
+# still known, so a truncated answer is reported as truncated.
 MAX_ANSWER = 20000
 MAX_COLUMNS = 12
 MAX_READER_JSON = 12000
