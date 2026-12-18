@@ -88,6 +88,8 @@ def contract(runtime, provider_enabled, staging, caps):
             "approval_required":True,"provider_automatic_retry":False,
             "independent_review":"synthetic numeric aggregate buckets; sealed ChatGPT totals omitted from Claude prompt",
             "scope":"synthetic numeric review; separately attested non-confidential standalone questions; no private data or raw file dispatch",
+            "deterministic_verifiers":["balance_scale_decision_tree","exact_rational_equalities"],
+            "verification_policy":"Free-text answers are unverified; only explicit supported structured claims can be independently tested.",
             "standalone_questions":{"enabled":bool(provider_enabled),"max_characters":1000,"requires_public_nonconfidential_attestation":True,"approval_required":True},
             "staging":staging,"native_formats":sorted(caps.get("native_formats",{})),
             "streaming_formats":caps.get("streaming_formats",[]),
@@ -272,13 +274,118 @@ class QuestionManager:
                 if not isinstance(answer,str) or not answer.strip():
                     out.update(status="unverified",error_code="PROVIDER_NO_TEXT")
                 else:
-                    out.update(answer=answer,model_result_provenance="owner_approved_"+self.runtime+"_provider_response")
+                    out.update(answer=answer,verification_status="unverified_free_text",model_result_provenance="owner_approved_"+self.runtime+"_provider_response")
                 out["provider_attempted"]=True
             for key in ("error_code","retry_after_seconds","reason"):
                 if key in raw:out[key]=raw[key]
             job["observed"]={k:out[k] for k in ("status","external_sent","provider_attempted")}
             if out["status"] not in ("pending","running","blocked"):job["terminal"]=copy.deepcopy(out)
             return out
+
+
+def verify_balance_tree(ball_count,max_weighings,nodes):
+    """Exhaustively simulate one anomalous ball, either heavier or lighter.
+    A tree is data, not executable code. L/E/R indicate left heavy/equal/right heavy.
+    """
+    if type(ball_count) is not int or not 2<=ball_count<=40:
+        raise ValueError("Ball count must be 2 to 40")
+    if type(max_weighings) is not int or not 1<=max_weighings<=5:
+        raise ValueError("Weighing limit must be 1 to 5")
+    if not isinstance(nodes,list) or not 1<=len(nodes)<=364:
+        raise ValueError("Decision tree must contain 1 to 364 nodes")
+    tree={}
+    for node in nodes:
+        if not isinstance(node,dict):raise ValueError("Invalid decision tree node")
+        path=node.get("path")
+        if not isinstance(path,str) or len(path)>max_weighings or any(c not in "LER" for c in path) or path in tree:
+            raise ValueError("Invalid or duplicate decision tree path")
+        keys=set(node)
+        if keys=={"path","left","right"}:
+            l,r=node["left"],node["right"]
+            if len(path)==max_weighings or not isinstance(l,list) or not isinstance(r,list) or not 1<=len(l)==len(r)<=ball_count//2:
+                raise ValueError("Weigh equal nonempty groups within the limit")
+            if any(type(b) is not int or not 1<=b<=ball_count for b in l+r) or len(set(l+r))!=len(l)+len(r):
+                raise ValueError("Ball numbers must be valid, unique and disjoint")
+        elif keys=={"path","ball","heavier"}:
+            if type(node["ball"]) is not int or not 1<=node["ball"]<=ball_count or type(node["heavier"]) is not bool:
+                raise ValueError("Invalid diagnosis")
+        elif keys!={"path","impossible"} or node["impossible"] is not True:
+            raise ValueError("Invalid terminal node")
+        tree[path]=node
+    if "" not in tree:raise ValueError("Missing root")
+    for path,node in tree.items():
+        if path and (path[:-1] not in tree or "left" not in tree[path[:-1]]):
+            raise ValueError("Orphaned decision tree node")
+        if "left" in node and any(path+c not in tree for c in "LER"):
+            raise ValueError("Every weighing requires L, E and R branches")
+    failures=[]; reached=set(); passed_count=0; paths={}
+    for ball in range(1,ball_count+1):
+        for heavier in (False,True):
+            path=""; visits=0
+            while "left" in tree[path]:
+                node=tree[path];reached.add(path)
+                delta=1 if heavier else -1
+                diff=delta*((ball in node["left"])-(ball in node["right"]))
+                path+=("L" if diff>0 else "R" if diff<0 else "E")
+                visits+=1
+            reached.add(path);leaf=tree[path]
+            actual={"ball":ball,"heavier":heavier}
+            paths[path]=paths.get(path,0)+1
+            predicted={"ball":leaf.get("ball"),"heavier":leaf.get("heavier")} if "ball" in leaf else None
+            if predicted==actual:
+                passed_count+=1
+            else:
+                failures.append({"scenario":actual,"outcome_path":path,"claimed":predicted,"weighings":visits})
+    false_leaves=sorted(p for p,n in tree.items() if p not in reached and "ball" in n)
+    unreachable_tests=sorted(p for p,n in tree.items() if p not in reached and "left" in n)
+    passed=passed_count==ball_count*2 and not false_leaves and not unreachable_tests
+    return {"passed":passed,"verification_status":"verified_within_model" if passed else "counterexample_found",
+            "verification_scope":"One anomalous ball of unknown heavier/lighter direction, all other balls identical, ideal balance scale; structured claims only",
+            "scenario_count":ball_count*2,"passed_scenarios":passed_count,"failed_scenarios":len(failures),
+            "distinct_terminal_outcomes":len(paths),"ambiguous_outcomes":sorted(p for p,v in paths.items() if v>1),
+            "counterexamples":failures,"false_diagnoses_on_impossible_paths":false_leaves,"unreachable_weighings":unreachable_tests,
+            "claim_sha256":sha({"ball_count":ball_count,"max_weighings":max_weighings,"nodes":nodes}),
+            "source":"caller_structured_claim","provider_calls":0}
+
+def verify_arithmetic(claims):
+    """Check equality of bounded rational expression trees; no eval or float."""
+    import re
+    from fractions import Fraction
+    if not isinstance(claims,list) or not 1<=len(claims)<=32:
+        raise ValueError("Provide 1 to 32 arithmetic claims")
+    remaining=1024
+    def calc(value,depth=0):
+        nonlocal remaining
+        remaining-=1
+        if remaining<0 or depth>8:raise ValueError("Expression complexity limit")
+        if isinstance(value,str):
+            if len(value)>32 or not re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?",value):
+                raise ValueError("Use finite decimal strings as constants")
+            return Fraction(value)
+        if not isinstance(value,dict) or set(value)!={"op","args"} or not isinstance(value["args"],list) or value["op"] not in ("add","sub","mul","div") or len(value["args"])!=2:
+            raise ValueError("Use add/sub/mul/div nodes with exactly two operands")
+        a,b=(calc(x,depth+1) for x in value["args"])
+        op=value["op"]
+        if op=="add":out=a+b
+        elif op=="sub":out=a-b
+        elif op=="mul":out=a*b
+        else:
+            if b==0:raise ValueError("Division by zero")
+            out=a/b
+        if max(out.numerator.bit_length(),out.denominator.bit_length())>2048:
+            raise ValueError("Exact rational size limit")
+        return out
+    rows=[]
+    for i,claim in enumerate(claims,1):
+        if not isinstance(claim,dict) or set(claim)!={"left","right"}:
+            raise ValueError("Every arithmetic claim needs left and right expressions")
+        a,b=calc(claim["left"]),calc(claim["right"])
+        rows.append({"index":i,"left_exact":str(a),"right_exact":str(b),"delta_exact":str(a-b),"passed":a==b})
+    passed=all(x["passed"] for x in rows)
+    return {"passed":passed,"verification_status":"verified_within_model" if passed else "counterexample_found",
+            "verification_scope":"Exact rational equality for supplied expressions only; no rounding or interpretation of free text",
+            "claim_count":len(rows),"passed_claims":sum(x["passed"] for x in rows),"rows":rows,
+            "claim_sha256":sha(claims),"source":"caller_structured_claim","provider_calls":0}
 
 def review_tools(schema, ref, totals, string, integer):
     result=[
@@ -292,10 +399,14 @@ def review_tools(schema, ref, totals, string, integer):
                {"question":{"type":"string","minLength":1,"maxLength":1000},"public_nonconfidential":{"type":"boolean"},"request_id":string}),
         schema("v8_question_result","Retrieve owner-approved answer; never send or automatically retry.",
                {"request_id":string,"review_ref":string,"preview_sha256":string}),
+        schema("v8_verify_balance_tree","Exhaustively simulate all heavier/lighter scenarios for a structured ideal balance-scale tree; path is a string of L/E/R, empty root. Nodes: {path,left,right}, {path,ball,heavier}, or {path,impossible:true}. No external calls.",
+               {"ball_count":{"type":"integer","minimum":2,"maximum":40},"max_weighings":{"type":"integer","minimum":1,"maximum":5},"nodes":{"type":"array","minItems":1,"maxItems":364,"items":{"type":"object"}}}),
+        schema("v8_verify_arithmetic","Check exact rational equality for each left/right expression using decimal strings or nested {op:add/sub/mul/div,args:[a,b]}. No executable code or external calls.",
+               {"claims":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object"}}}),
         schema("v8_download_chunk","Read a verified synthetic report by checksum-checked chunks.",
                {**ref,"offset":integer,"length":integer})
     ]
     for t in result:
-        t["annotations"]["readOnlyHint"]=t["name"] in ("v8_status","v8_diagnostics","v8_download_chunk","v8_question_result")
+        t["annotations"]["readOnlyHint"]=t["name"] in ("v8_status","v8_diagnostics","v8_download_chunk","v8_question_result","v8_verify_balance_tree","v8_verify_arithmetic")
         if t["name"]=="v8_download_chunk":t["inputSchema"]["required"]=["transfer_ref"]
     return result
