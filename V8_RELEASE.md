@@ -14,9 +14,11 @@ This is **8.0.0-rc.1**, not a guarantee of 100% availability. It preserves the o
 Keep v7_status as a compatibility check, then refresh the MCP developer connector's tool list if the new tools are absent:
 - v8_status: runtime identity, common contract, data scope, media readiness and actual limits. Provider configured does not prove live response.
 - v8_diagnostics: content-free process counters.
-- v8_prepare_review: verified synthetic amount/vat CSV, 4–1000 rows, caller's two decimal totals, unique request_id. Same request_id + same data is idempotent while the live process and TTL survive. Claude sees only two numeric buckets, not ChatGPT's submitted totals. Owner approval required, no send during preparation.
+- v8_prepare_review: verified synthetic amount/vat CSV, 2–1000 rows (the floor is two because the reader fills two aggregate buckets; `review_row_bounds` in `v8_status` publishes it), caller's two decimal totals, unique request_id. Same request_id + same data is idempotent while the live process and TTL survive. Claude sees only two numeric buckets, not ChatGPT's submitted totals. Owner approval required, no send during preparation.
 - v8_review_result: request_id + review_ref + preview_sha256; no new model call. Completed valid provider result is compared with sealed caller totals and deterministic Decimal reader. Automatically produces a JSON report if staging capacity permits.
 - v8_download_chunk: verified synthetic report, chunk and file SHA-256. Report absence is explicit.
+- Streaming CSV and TSV accept a quoted field spanning physical lines; `quoted_multiline_records` in the capabilities says so. A single logical record stays bounded by `max_record_characters`.
+- A tool error names its cause: `INVALID_FILE_FORMAT`, `MINIMUM_ROWS_REQUIRED`, `REQUEST_ID_CONFLICT`, `PROVIDER_NOT_CONFIGURED` and `LIMIT_EXCEEDED` are distinct; a bounded-reader limit is no longer reported as a rejected request, and malformed content is no longer reported as a size limit.
 Both runtimes use the same V8 schemas and report structure. The new common review is **aggregate arithmetic**, not an independent semantic reading of every file format. Existing V7 local file reviews remain available. Actual provider success requires new owner-approved operational testing; simulated tests are not real Claude results.
 
 ## Recovery and release gates
