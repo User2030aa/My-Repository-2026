@@ -415,6 +415,22 @@ class V8ContractTests(ReviewTestCase):
         # A replay stages no second review.
         self.assertEqual(sum(1 for t in C.STATE.values() if t["kind"] == "totals"), 1)
 
+    def test_a_replay_after_a_result_reports_the_observed_state(self):
+        # A replay must not advertise the old approval link, and must not report
+        # "pending", once the caller has already collected a result.
+        self.reply(json.dumps({"amount": AMOUNT, "vat": VAT}))
+        staged = self.prepare()
+        self.approve(staged["review_ref"])
+        out = v7_local.V8_MANAGER.result("test-request-1", staged["review_ref"], staged["preview_sha256"])
+        self.assertEqual(out["status"], "completed")
+        again = v7_local.V8_MANAGER.prepare(self.transfer, {"amount": AMOUNT, "vat": VAT}, "test-request-1")
+        self.assertTrue(again["replayed"])
+        self.assertEqual(again["status"], "completed")
+        self.assertIsNone(again["approval_url"])
+        self.assertTrue(again["provider_attempted"])
+        self.assertGreaterEqual(again["expires_in"], 0)
+        self.assertLessEqual(again["expires_in"], v7_local.V8_MANAGER.TTL)
+
     def test_a_reused_request_id_with_other_data_is_refused(self):
         self.prepare()
         with self.assertRaises(ValueError) as caught:

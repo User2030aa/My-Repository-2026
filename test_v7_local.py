@@ -87,6 +87,25 @@ class TransportTests(ServerTestCase):
                 "Origin": "https://untrusted.example", "Content-Type": "application/json"})[0], 403)
             network.assert_not_called()
 
+    def test_a_refused_post_answers_instead_of_dropping_the_connection(self):
+        # The handler must read a refused request's body before it answers.
+        # Closing a socket that still holds unread bytes makes Windows reset
+        # the connection, which showed up as roughly one dropped reply in four.
+        # The drop is timing-dependent: without the drain, measured runs on
+        # Windows 11 dropped between 1 and 9 of every 60 refusals, so this
+        # catches a regression over repeated runs rather than on every run.
+        body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                           "params": {"pad": "x" * 20000}})
+        cases = (
+            (403, "/mcp", {"Origin": "https://untrusted.example", "Content-Type": "application/json"}),
+            (404, "/not-mcp", {"Content-Type": "application/json"}),
+            (415, "/mcp", {"Content-Type": "text/plain"}),
+        )
+        for expected, path, headers in cases:
+            with self.subTest(status=expected):
+                for _ in range(40):
+                    self.assertEqual(self.request("POST", path, body, headers)[0], expected)
+
     def test_health_names_the_release_and_contract(self):
         body = json.loads(self.request("GET", "/healthz")[1])
         self.assertEqual(body["version"], v7_local.VERSION)
