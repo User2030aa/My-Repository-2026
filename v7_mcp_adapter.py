@@ -68,6 +68,14 @@ def safe_tool_error(exc):
         # is a caller mistake, not a rejected request, and used to read as REQUEST_REJECTED.
         (("request id reused",),"REQUEST_ID_CONFLICT","This review request id is already committed to different inputs; use a new id.",False),
         (("minimum rows",),"MINIMUM_ROWS_REQUIRED","Too few numeric data rows for a blind review; see review_row_bounds in the contract.",False),
+        # The free-text question path. Four causes used to collapse into one
+        # REQUEST_REJECTED, so a caller could not tell a missing attestation from text
+        # the runtime would never accept. Each keeps its own code, as on the review path.
+        (("standalone questions are not enabled",),"QUESTIONS_NOT_ENABLED","Standalone questions are off for this runtime; the owner must set V8_STANDALONE_QUESTIONS=approved before one can be staged.",False),
+        (("question attestation required",),"ATTESTATION_REQUIRED","Set public_nonconfidential to true to declare the question text non-confidential. The runtime does not classify content.",False),
+        (("question length rejected",),"QUESTION_LENGTH_REJECTED","The question is empty or longer than the published limit; see standalone_questions in the contract.",False),
+        (("question text rejected",),"QUESTION_TEXT_REJECTED","The question text contains control characters or is not valid UTF-8.",False),
+        (("question request id rejected",),"INVALID_REQUEST_ID","The request id must be 8 to 80 characters of letters, digits, underscore or hyphen.",False),
         (("reviews disabled","provider disabled"),"PROVIDER_NOT_CONFIGURED","The Claude provider is off for this runtime; the owner must enable it before a review can be staged.",False),
         # Each pattern names the limit it means. A bare "limit" also matched the word
         # "delimiter", so malformed CSV and JSON were reported as LIMIT_EXCEEDED.

@@ -10,6 +10,7 @@ import urllib.error
 from unittest.mock import patch
 from http.client import HTTPConnection
 from decimal import Decimal
+import os
 import v8_core as core
 import v7_file_engine as engine
 import v7_mcp_adapter as v7
@@ -40,6 +41,8 @@ class V8Tests(unittest.TestCase):
         local.V8_MANAGER.jobs.clear();cloud.V8_MANAGER.jobs.clear()
     def get(self,app,name,**args):
         bad,r=rpc(app,name,**args);self.assertFalse(bad,r);return r
+    def error(self,app,name,**args):
+        bad,r=rpc(app,name,**args);self.assertTrue(bad,r);return r["error_code"]
     def prepare(self,app,key,totals=TOTALS):
         return self.get(app,"v8_prepare_review",transfer_ref=self.ref,chatgpt=totals,request_id=key)
     def result(self,app,p):
@@ -331,6 +334,100 @@ class V8Tests(unittest.TestCase):
         finally:
             cloud_files.SLOTS.release()
 
+    def test_free_text_questions_need_a_separate_owner_opt_in(self):
+        """The numeric review keeps private data out by its two-column scope. This path
+        sends whatever the caller sends, so it is off until the owner turns it on."""
+        import v7_local_claude as lc
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(core.QUESTION_GATE, None)
+            self.assertFalse(core.questions_enabled())
+            names = [t["name"] for t in local.tools()]
+            for hidden in core.QUESTION_TOOLS:
+                self.assertNotIn(hidden, names)
+            self.assertFalse(self.get(local, "v8_status")["standalone_questions"]["enabled"])
+            # Hidden from discovery, but a caller that tries anyway must learn why.
+            with patch.dict(local.LOCAL_CLAUDE, {"enabled": True}), \
+                 patch.dict(lc.RUNNER, {"run": lambda p: self.fail("sent while the gate was off")}):
+                self.assertEqual(self.error(local, "v8_prepare_question", question="Capital of France?",
+                                            public_nonconfidential=True, request_id="gate-off-1"),
+                                 "QUESTIONS_NOT_ENABLED")
+                self.assertEqual(self.error(local, "v8_question_result", request_id="gate-off-1",
+                                            review_ref="x" * 32, preview_sha256="y" * 64),
+                                 "QUESTIONS_NOT_ENABLED")
+        with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}):
+            self.assertIn("v8_prepare_question", [t["name"] for t in local.tools()])
+            published = self.get(local, "v8_status")["standalone_questions"]
+            self.assertTrue(published["owner_opt_in_granted"])
+            self.assertEqual(published["owner_opt_in_variable"], core.QUESTION_GATE)
+            # The caller attests about its own text; say so rather than implying a check.
+            self.assertTrue(published["attestation_is_caller_declared"])
+            self.assertFalse(published["content_classification_performed"])
+
+    def test_each_question_refusal_carries_its_own_code(self):
+        """Four causes used to collapse into one REQUEST_REJECTED, so a caller could not
+        tell a missing attestation from text the runtime would never accept."""
+        cases = {
+            "ATTESTATION_REQUIRED": dict(question="Capital of France?", public_nonconfidential=False, request_id="code-0001"),
+            "QUESTION_LENGTH_REJECTED": dict(question="x" * 1001, public_nonconfidential=True, request_id="code-0002"),
+            "QUESTION_TEXT_REJECTED": dict(question="a\x00b", public_nonconfidential=True, request_id="code-0003"),
+            "INVALID_REQUEST_ID": dict(question="Capital of France?", public_nonconfidential=True, request_id="no"),
+        }
+        with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}), \
+             patch.dict(local.LOCAL_CLAUDE, {"enabled": True}):
+            for expected, arguments in cases.items():
+                self.assertEqual(self.error(local, "v8_prepare_question", **arguments), expected, expected)
+            self.assertEqual(self.error(local, "v8_prepare_question", question="   ",
+                                        public_nonconfidential=True, request_id="code-0004"),
+                             "QUESTION_LENGTH_REJECTED")
+
+    def test_a_truncated_answer_is_reported_as_truncated(self):
+        """The cap is applied where the original length is still known. A backend that cut
+        the text first would hand back a short answer with answer_truncated false."""
+        import hashlib
+        long_answer = "y" * (core.ANSWER_MAX_CHARACTERS + 500)
+        state = {"status": "pending"}
+        def prepare(q):
+            return {"review_ref": "trunc-review", "preview_sha256": hashlib.sha256(q.encode()).hexdigest(),
+                    "approval_url": "http://127.0.0.1/approval", "external_sent": False}
+        def result(ref, sha):
+            return {"status": state["status"], "external_sent": True, "answer": long_answer}
+        manager = core.QuestionManager("local", prepare, result)
+        with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}):
+            staged = manager.prepare("How long is a piece of string?", True, "trunc-0001")
+            state["status"] = "done"
+            out = manager.result("trunc-0001", staged["review_ref"], staged["preview_sha256"])
+        self.assertEqual(out["status"], "completed")
+        self.assertEqual(len(out["answer"]), core.ANSWER_MAX_CHARACTERS)
+        self.assertTrue(out["answer_truncated"])
+        self.assertEqual(out["answer_character_limit"], core.ANSWER_MAX_CHARACTERS)
+
+    def test_the_legacy_cloud_question_name_carries_the_same_gate(self):
+        """ask_claude is the cloud's older name for the same caller-supplied free text.
+        Gating only the v8_* names left the path open there."""
+        self.assertIn("ask_claude", core.QUESTION_TOOLS)
+        with patch.dict("os.environ", {}, clear=False):
+            os.environ.pop(core.QUESTION_GATE, None)
+            self.assertNotIn("ask_claude", cloud_tool_names())
+            with self.assertRaises(ValueError) as caught:
+                cloud.ask_claude("Capital of France?", True)
+            self.assertIn(core.QUESTION_GATE, str(caught.exception))
+            # A review prompt the runtime built is not caller text and must still stage.
+            self.assertEqual(cloud.stage_question("Synthetic numeric check", True)["external_sent"], False)
+        with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}):
+            self.assertIn("ask_claude", cloud_tool_names())
+
+    def test_the_v7_answer_limit_is_not_lowered_by_the_v8_ceiling(self):
+        """The V8 cap belongs to the question result. Lowering the V7 constant would also
+        shorten V7 file analysis, which this gate has nothing to do with."""
+        import v7_local_claude as lc
+        self.assertGreater(lc.MAX_ANSWER, core.ANSWER_MAX_CHARACTERS)
+
+    def test_both_runtimes_share_one_answer_ceiling(self):
+        with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}):
+            for app in (local, cloud):
+                self.assertEqual(self.get(app, "v8_status")["standalone_questions"]["max_answer_characters"],
+                                 core.ANSWER_MAX_CHARACTERS)
+
     def test_contract_publishes_the_review_row_bounds(self):
         for app in (local,cloud):
             status=self.get(app,"v8_status")
@@ -349,7 +446,18 @@ class V8Tests(unittest.TestCase):
             self.assertEqual(sum(not x["replayed"] for x in out),1)
             send.assert_not_called()
 
+def cloud_tool_names():
+    r=cloud.rpc({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
+    return [t["name"] for t in r["result"]["tools"]]
+
+
 class StandaloneQuestionTests(unittest.TestCase):
+    def setUp(self):
+        # These exercise the path itself, so they opt in. That the path is off by default
+        # is covered by test_free_text_questions_need_a_separate_owner_opt_in.
+        gate=patch.dict("os.environ",{core.QUESTION_GATE:"approved"})
+        gate.start();self.addCleanup(gate.stop)
+
     def test_question_manager_no_dispatch_and_replay(self):
         import hashlib
         sent=[]

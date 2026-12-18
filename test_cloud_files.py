@@ -90,9 +90,10 @@ class FileTests(unittest.TestCase):
         req={"jsonrpc":"2.0","id":1,"method":"tools/list"}
         call={"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"file_capabilities","arguments":{}}}
         with patch.dict(os.environ,{"CLOUD_FILE_PREVIEW":"disabled"}):
-            self.assertEqual(len(p.rpc(req)["result"]["tools"]),16);self.assertTrue(p.rpc(call)["result"]["isError"])
+            # 15, not 16: ask_claude needs V8_STANDALONE_QUESTIONS; see test_v8_core.
+            self.assertEqual(len(p.rpc(req)["result"]["tools"]),15);self.assertTrue(p.rpc(call)["result"]["isError"])
         with patch.dict(os.environ,{"CLOUD_FILE_PREVIEW":"approved"}):
-            self.assertEqual(len(p.rpc(req)["result"]["tools"]),21);self.assertFalse(p.rpc(call)["result"]["isError"])
+            self.assertEqual(len(p.rpc(req)["result"]["tools"]),20);self.assertFalse(p.rpc(call)["result"]["isError"])
         from cloud_tools import rpc
         self.assertEqual(len(rpc(req)["result"]["tools"]),9);self.assertIn("error",rpc(call))
     def test_upload_browser_auth_and_flag(self):
