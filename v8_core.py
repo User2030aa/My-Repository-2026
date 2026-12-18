@@ -91,6 +91,8 @@ def contract(runtime, provider_enabled, staging, caps):
             "staging":staging,"native_formats":sorted(caps.get("native_formats",{})),
             "streaming_formats":caps.get("streaming_formats",[]),
             "max_analysis_bytes":caps.get("max_analysis_bytes"),
+            "review_row_bounds":caps.get("review_row_bounds"),
+            "quoted_multiline_records":caps.get("streaming_table_limits",{}).get("quoted_multiline_records"),
             "media_readiness":caps.get("media_readiness",{}),
             "cloud_restart_requires_restage":runtime=="cloud",
             "review_state_restart_policy":"pending approvals never replay after restart; new approval required",

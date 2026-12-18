@@ -16,7 +16,12 @@ class FileEngineTests(unittest.TestCase):
         self.assertEqual(result["sha256"],hashlib.sha256(raw).hexdigest())
         table=stream_summary(io.BytesIO(b"amount\tvat\n100\t15\n200\t30\n"),"tsv")
         self.assertEqual(table["analysis"]["numeric_columns"][0]["sum"],"300")
-        for bad in (b'a,b\n"x\ny",1\n',b'a,b\n1\n',b'x\n'+b'a'*65537):
+        # A quoted field may span physical lines; it is one logical record.
+        multiline=stream_summary(io.BytesIO(b'a,b\n"x\ny",1\n'),"csv")
+        self.assertEqual(multiline["analysis"]["rows"],2)
+        self.assertEqual(multiline["analysis"]["columns"],2)
+        # An unterminated quote, a ragged row and an overlong record still fail.
+        for bad in (b'a,b\n"x\ny,1\n',b'a,b\n1\n',b'x\n'+b'a'*65537):
             with self.assertRaises((ValueError,csv.Error)):
                 stream_summary(io.BytesIO(bad),"csv")
 

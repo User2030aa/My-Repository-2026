@@ -63,7 +63,21 @@ def safe_tool_error(exc):
         (("offset","replay"),"INVALID_OFFSET","Offset or replay was rejected; query the committed offset.",False),
         (("verify transfer","verify file","verified","verify a synthetic"),"NOT_VERIFIED","A complete, verified transfer is required.",False),
         (("scope","synthetic data only","synthetic fixtures","public staging"),"SCOPE_REJECTED","Data classification or scope is not permitted.",False),
-        (("quota","bounded transfer","limit","size","too large"),"LIMIT_EXCEEDED","Input, parser or resource limit exceeded; see file capabilities.",False),
+        # Before the generic limit rule: the same request_id with different inputs
+        # is a caller mistake, not a rejected request, and used to read as REQUEST_REJECTED.
+        (("request id reused",),"REQUEST_ID_CONFLICT","This review request id is already committed to different inputs; use a new id.",False),
+        (("minimum rows",),"MINIMUM_ROWS_REQUIRED","Too few numeric data rows for a blind review; see review_row_bounds in the contract.",False),
+        (("reviews disabled","provider disabled"),"PROVIDER_NOT_CONFIGURED","The Claude provider is off for this runtime; the owner must enable it before a review can be staged.",False),
+        # Each pattern names the limit it means. A bare "limit" also matched the word
+        # "delimiter", so malformed CSV and JSON were reported as LIMIT_EXCEEDED.
+        (("quota","bounded transfer","row limit","cell limit","length limit","parser limit",
+          "resource limit","size limit","limit exceeded","reader's limits","too large"),
+         "LIMIT_EXCEEDED","Input, parser or resource limit exceeded; see file capabilities.",False),
+        (("invalid file format","could not be read","could not read this content","unreadable reply",
+          "delimiter","unterminated","unexpected end of data","row width","empty table","empty stream",
+          "newline inside string","new-line character","unquoted field","expecting","extra data",
+          "invalid control character","invalid \\escape"),
+         "INVALID_FILE_FORMAT","The file content is malformed or does not match the declared format.",False),
         (("numeric","non-finite","nonfinite","amount","malformed row","header"),"INVALID_NUMERIC_DATA","Invalid or incomplete numeric data; no trusted aggregate was produced.",False),
         (("format","reader","parse","unsupported"),"PARSER_REJECTED","The format is unsupported, malformed or rejected by the bounded reader.",False),
     )
@@ -233,6 +247,8 @@ def v7_triple_verification(transfer_ref, chatgpt, claude):
         result["model_result_provenance"]="caller_supplied_unverified"
         return result
 
+MIN_REVIEW_ROWS = 2
+MAX_REVIEW_ROWS = 1000
 REVIEW_AMOUNT = re.compile(r"-?[0-9]{1,12}(?:\.[0-9]{1,2})?\Z")
 REVIEW_TOTAL = re.compile(r"-?[0-9]{1,18}(?:\.[0-9]{1,2})?\Z")
 
@@ -261,13 +277,15 @@ def review_inputs(transfer_ref):
             for row in reader:
                 if len(row)!=2 or not all(REVIEW_AMOUNT.fullmatch(x) for x in row):
                     raise ValueError("Numeric rows only")
-                if count>=1000:
-                    raise ValueError("Review row limit")
+                if count>=MAX_REVIEW_ROWS:
+                    raise ValueError(f"Review row limit exceeded: at most {MAX_REVIEW_ROWS} numeric data rows")
                 for key,value in zip(("amount","vat"),row):
                     groups[count%2][key]+=Decimal(value)
                 count+=1
-        if count<4:
-            raise ValueError("At least two rows per aggregate bucket required")
+        # Two buckets, filled round-robin, so two data rows is the real minimum:
+        # at three rows the buckets hold two and one, which still sums exactly.
+        if count<MIN_REVIEW_ROWS:
+            raise ValueError(f"Minimum rows required: at least {MIN_REVIEW_ROWS} numeric data rows")
         reference=_reference(transfer_ref)["totals"]
         if any(sum(g[k] for g in groups)!=Decimal(reference[k]) for k in reference):
             raise ValueError("Staging integrity failed")
@@ -304,7 +322,8 @@ def v7_file_capabilities():
                 "media_readiness":{"media_enabled":False},"max_staged_bytes":QUOTA,
                 "max_analysis_bytes":0,"streaming_formats":sorted(STREAM_FORMATS|TEXT_ALIASES),
                 "max_streaming_analysis_bytes":min(QUOTA,STREAM_MAX_BYTES),
-                "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":False},
+                "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":True},
+                "review_row_bounds":{"min_rows":MIN_REVIEW_ROWS,"max_rows":MAX_REVIEW_ROWS,"aggregate_buckets":2},
                 "analysis_scope":"synthetic UTF-8 text and table streaming only",
                 "limitations":["No native Windows Office, PDF, image, audio, archive or video parsing.",
                                "Fixed-size parser buffers and 22-second parent timeout; POSIX memory/CPU rlimits unavailable.",
@@ -326,7 +345,8 @@ def v7_file_capabilities():
             "max_staged_bytes":QUOTA,"max_analysis_bytes":caps["max_upload_bytes"],
             "streaming_formats":sorted(STREAM_FORMATS | TEXT_ALIASES),
             "max_streaming_analysis_bytes":min(QUOTA,STREAM_MAX_BYTES),
-            "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":False},
+            "streaming_table_limits":{"max_cells":STREAM_MAX_CELLS,"max_columns":64,"max_record_characters":STREAM_MAX_LINE,"quoted_multiline_records":True},
+            "review_row_bounds":{"min_rows":MIN_REVIEW_ROWS,"max_rows":MAX_REVIEW_ROWS,"aggregate_buckets":2},
             "analysis_scope":"bounded previews; large UTF-8 text/table streaming; not full-document semantic analysis",
             "limitations":caps["limitations"],"external_provider_calls":0}
 
@@ -337,8 +357,12 @@ def _stream_worker(source, parser_format):
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL","SYSTEMROOT","WINDIR") if key in os.environ}
         command=[sys.executable,"-I",str(Path(__file__).with_name("v7_file_engine.py").resolve()),parser_format]
         r=subprocess.run(command,stdin=source,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env=env,timeout=22,check=False)
-        if r.returncode or len(r.stdout)>64*1024:
-            raise ValueError("Streaming parser rejected or resource limit")
+        if len(r.stdout)>64*1024:
+            raise ValueError("Streaming parser output size limit exceeded")
+        if r.returncode==2:
+            raise ValueError("Streaming parser record or cell limit exceeded")
+        if r.returncode:
+            raise ValueError("Invalid file format: the streaming parser could not read this content")
         return json.loads(r.stdout)
     except (OSError,subprocess.TimeoutExpired):
         raise ValueError("Streaming analysis unavailable or timed out") from None
@@ -361,8 +385,11 @@ def v7_analyze_file(transfer_ref,format):
             raise ValueError("Windows worker accepts only synthetic fixtures")
         stream_mode=parser_format in STREAM_FORMATS
         limit=caps["max_streaming_analysis_bytes"] if stream_mode else caps["max_analysis_bytes"]
-        if not t["verified"] or not 0<t["size"]<=limit:
-            raise ValueError("Verify file and check parser limit")
+        # Two separate causes, so NOT_VERIFIED no longer swallows a size overrun.
+        if not t["verified"]:
+            raise ValueError("Verify file before analysis")
+        if not 0<t["size"]<=limit:
+            raise ValueError("Analysis size limit exceeded for this parser")
         expected=t["sha"]
         scope=t["scope"]
         if stream_mode:
