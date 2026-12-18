@@ -23,8 +23,11 @@ def scoped(result,scope):
     result["data_scope"]=scope
     return result
 def upload_limit(): return (10 if large_enabled() else 5 if media_enabled() else 1)*1024*1024
-from v8_core import ANALYSIS_MAX_BYTES
-MAX_BYTES=ANALYSIS_MAX_BYTES # shared ceiling; upload_limit applies this runtime's feature gate
+# Must equal v8_core.ANALYSIS_MAX_BYTES and v7_local_files.MAX_LOCAL_BYTES. A literal
+# and not an import: this file is also spawned as an isolated child worker with
+# `python -I`, which keeps its directory off sys.path so untrusted file bytes cannot
+# plant a sibling module. test_both_runtimes_share_one_analysis_ceiling enforces the match.
+MAX_BYTES=10*1024*1024 # shared ceiling; upload_limit applies this runtime's feature gate
 MAX_INLINE=96*1024
 MAX_ZIP_BYTES=8*1024*1024
 MAX_TEXT=2500

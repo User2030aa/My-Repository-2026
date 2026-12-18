@@ -230,6 +230,19 @@ class V8Tests(unittest.TestCase):
             self.assertEqual(status["analysis_limit_below_ceiling"],
                              isinstance(effective,int) and 0<effective<core.ANALYSIS_MAX_BYTES)
 
+    def test_isolated_child_workers_import_nothing_from_their_own_directory(self):
+        """Each of these files is spawned as `python -I <file>`, which keeps its own
+        directory off sys.path so untrusted file bytes cannot plant a sibling module.
+        A module-level sibling import therefore breaks every spawn, and only on the
+        platform whose parsers are installed. Two commits made that mistake."""
+        import subprocess,sys,pathlib
+        for name in ("cloud_files.py","v7_local_files.py","v7_file_engine.py"):
+            path=pathlib.Path(__file__).with_name(name)
+            done=subprocess.run([sys.executable,"-I",str(path),"csv"],input=b"",
+                                stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+            self.assertNotIn(b"ModuleNotFoundError",done.stderr,name)
+            self.assertNotIn(b"ImportError",done.stderr,name)
+
     def test_contract_publishes_the_review_row_bounds(self):
         for app in (local,cloud):
             status=self.get(app,"v8_status")
