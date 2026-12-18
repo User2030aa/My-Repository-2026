@@ -1,6 +1,7 @@
 """V7 private staging for synthetic or explicitly approved public data. No raw-file provider dispatch."""
 import base64
 import binascii
+import copy
 import csv
 from decimal import Decimal
 import hashlib
@@ -313,7 +314,35 @@ def media_readiness():
             "speech_prerequisites_present":decoder and modules["numpy"] and modules["pywhispercpp"] and assets["ggml-tiny-q5_1.bin"],
             "asset_hashes_verified_on_use":True}
 
+CAPS_TTL_SECONDS=5.0
+_CAPS={}
+_CAPS_LOCK=threading.Lock()
+
+def reset_capability_cache():
+    """Forget the cached capability answer. For tests that change what it probes."""
+    with _CAPS_LOCK:
+        _CAPS.clear()
+
 def v7_file_capabilities():
+    """Cached for CAPS_TTL_SECONDS. On Linux this asks the import system about several
+    optional parsers and runs the media preflight on every call, which dominated
+    v8_status under concurrency. Every probe is a preflight; asset hashes are still
+    verified on use, so a stale answer cannot let an unverified model run."""
+    key=(os.getenv("CLOUD_MEDIA_PREVIEW"),os.getenv("CLOUD_PUBLIC_FILE_PREVIEW"),
+         os.getenv("CLOUD_LARGE_UPLOAD_PREVIEW"),os.getenv("CLOUD_ASYNC_SPEECH_PREVIEW"),
+         os.getenv("CLOUD_SPEECH_PREVIEW"),os.getenv("CLOUD_V7_EXCHANGE"),os.getenv("PATH"))
+    now=time.monotonic()
+    with _CAPS_LOCK:
+        cached=_CAPS.get(key)
+        if cached is not None and cached[0]>now:
+            return copy.deepcopy(cached[1])
+    answer=_file_capabilities_uncached()
+    with _CAPS_LOCK:
+        _CAPS.clear()
+        _CAPS[key]=(now+CAPS_TTL_SECONDS,answer)
+    return copy.deepcopy(answer)
+
+def _file_capabilities_uncached():
     if sys.platform=="win32":
         return {"synthetic_only":True,"public_nonconfidential_staging_enabled":False,
                 "worker_platform_supported":True,"worker_mode":"windows_bounded_streaming",
@@ -351,7 +380,8 @@ def v7_file_capabilities():
             "limitations":caps["limitations"],"external_provider_calls":0}
 
 def _stream_worker(source, parser_format):
-    if not cloud_files.SLOTS.acquire(blocking=False):
+    # Queue for the single analysis worker rather than refusing the moment it is taken.
+    if not cloud_files.acquire_slot():
         raise ValueError("Analysis worker busy")
     try:
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL","SYSTEMROOT","WINDIR") if key in os.environ}

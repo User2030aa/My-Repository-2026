@@ -44,6 +44,15 @@ KINDS={
 STATE={}
 LOCK=threading.RLock()
 SLOTS=threading.BoundedSemaphore(1)
+# One analysis worker at a time is the memory bound and stays. Callers queue for it
+# instead of being refused the instant it is taken: analyses are short, the HTTP server
+# already caps concurrent connections, so the queue depth is bounded by that. A caller
+# that waits this long still gets WORKER_BUSY, so the fail-closed contract is unchanged.
+SLOT_WAIT_SECONDS=10.0
+
+def acquire_slot(timeout=SLOT_WAIT_SECONDS):
+    """Wait for the analysis worker. False means the wait ran out, not that it is free."""
+    return SLOTS.acquire(timeout=timeout)
 
 def formats():
     if not media_enabled():return KINDS.copy()
@@ -264,7 +273,7 @@ def _media_worker(command,raw,env,timeout=28):
 
 def bounded_analyze(ext,raw,async_job=False,reserved=False):
     if ext not in formats() or not 0<len(raw)<=upload_limit():raise ValueError("size or type")
-    if not reserved and not SLOTS.acquire(blocking=False):raise ValueError("busy")
+    if not reserved and not acquire_slot():raise ValueError("busy")
     try:
         # Pass bytes via stdin, not argv, logs, paths, or environment. No cloud keys in worker.
         env={key:os.environ[key] for key in ("PATH","LANG","LC_ALL") if key in os.environ}

@@ -243,6 +243,94 @@ class V8Tests(unittest.TestCase):
             self.assertNotIn(b"ModuleNotFoundError",done.stderr,name)
             self.assertNotIn(b"ImportError",done.stderr,name)
 
+    def test_capability_probe_is_cached_but_not_stale_across_a_gate_change(self):
+        """Building this answer walks PATH and quizzes the import system. It was rebuilt
+        on every v8_status call, which is what degraded under concurrency."""
+        import v7_local_files as lf
+        for module in (v7, lf):
+            module.reset_capability_cache()
+            self.addCleanup(module.reset_capability_cache)
+        probe = v7._file_capabilities_uncached
+        with patch.object(v7, "_file_capabilities_uncached", side_effect=probe) as counted:
+            first = v7.v7_file_capabilities()
+            second = v7.v7_file_capabilities()
+            self.assertEqual(counted.call_count, 1)
+            self.assertEqual(first, second)
+            # A caller holding the answer must not be able to poison the cache.
+            second["native_formats"] = {"poisoned": True}
+            self.assertEqual(v7.v7_file_capabilities(), first)
+            self.assertEqual(counted.call_count, 1)
+            # A changed gate is a different answer, so the cache must not serve the old one.
+            with patch.dict("os.environ", {"CLOUD_MEDIA_PREVIEW": "approved"}):
+                v7.v7_file_capabilities()
+            self.assertEqual(counted.call_count, 2)
+            v7.reset_capability_cache()
+            v7.v7_file_capabilities()
+            self.assertEqual(counted.call_count, 3)
+
+    def test_local_capability_cache_follows_the_offline_media_gate(self):
+        import v7_local_files as lf
+        lf.reset_capability_cache()
+        self.addCleanup(lf.reset_capability_cache)
+        probe = lf._capabilities_uncached
+        with patch.object(lf, "_capabilities_uncached", side_effect=probe) as counted:
+            lf.capabilities()
+            lf.capabilities()
+            self.assertEqual(counted.call_count, 1)
+            with patch.dict("os.environ", {"V7_LOCAL_OFFLINE_MEDIA": "approved"}):
+                self.assertTrue(lf.capabilities()["media_readiness"]["media_enabled"])
+            self.assertEqual(counted.call_count, 2)
+            self.assertFalse(lf.capabilities()["media_readiness"]["media_enabled"])
+
+    def test_a_concurrent_analysis_waits_for_the_worker_instead_of_being_refused(self):
+        """RC.1 refused the instant the single slot was taken, so 57 of 64 calls at
+        sixteen callers came back WORKER_BUSY while the parser itself was never slow."""
+        import cloud_files
+        self.assertTrue(cloud_files.SLOTS.acquire(timeout=5))
+        released = threading.Event()
+
+        def hold():
+            released.wait(5)
+            cloud_files.SLOTS.release()
+
+        holder = threading.Thread(target=hold, daemon=True)
+        holder.start()
+        self.addCleanup(holder.join, 6)
+        try:
+            # The slot is taken, so this must block rather than fail at once.
+            start = time.monotonic()
+            with patch.object(cloud_files, "SLOT_WAIT_SECONDS", 5.0):
+                waiter = {}
+
+                def claim():
+                    waiter["got"] = cloud_files.acquire_slot()
+
+                thread = threading.Thread(target=claim, daemon=True)
+                thread.start()
+                time.sleep(0.2)
+                self.assertTrue(thread.is_alive(), "acquire_slot returned without waiting")
+                released.set()
+                thread.join(6)
+            self.assertTrue(waiter["got"])
+            self.assertLess(time.monotonic() - start, 6)
+        finally:
+            released.set()
+            try:
+                cloud_files.SLOTS.release()
+            except ValueError:
+                pass
+
+    def test_a_caller_that_waits_out_the_timeout_still_gets_the_busy_error(self):
+        """Queueing must not become unbounded: fail-closed still applies at the end."""
+        import cloud_files
+        self.assertTrue(cloud_files.SLOTS.acquire(timeout=5))
+        try:
+            start = time.monotonic()
+            self.assertFalse(cloud_files.acquire_slot(timeout=0.2))
+            self.assertGreaterEqual(time.monotonic() - start, 0.15)
+        finally:
+            cloud_files.SLOTS.release()
+
     def test_contract_publishes_the_review_row_bounds(self):
         for app in (local,cloud):
             status=self.get(app,"v8_status")
