@@ -324,9 +324,21 @@ def stage(raw=CSV):
 
 
 def release_staged():
+    """Empty staging, including what the reviews themselves staged.
+
+    Collecting a review result stages its verification report, which these
+    tests never asked for and so never recorded in STAGED. Staging holds 8
+    transfers at most for the whole process, so a report left behind takes a
+    slot from whatever module runs next.
+    """
     while STAGED:
         try:
             v7.v7_release_transfer(STAGED.pop())
+        except ValueError:
+            pass
+    for ref in list(v7.STATE):
+        try:
+            v7.v7_release_transfer(ref)
         except ValueError:
             pass
 
