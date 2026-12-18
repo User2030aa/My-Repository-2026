@@ -64,7 +64,7 @@ class FileTests(unittest.TestCase):
         self.assertEqual(f.upload(ref,csrf,"multipart/form-data; boundary=xyz",body)["status"],"completed")
         self.assertEqual(f.result(ref)["result"]["analysis"]["excerpt"],"SYNTHETIC ONLY")
         with self.assertRaises(ValueError):f.upload(ref,csrf,"multipart/form-data; boundary=xyz",body)
-        with patch.object(p,"ask_claude",return_value={"external_sent":False}) as ask:
+        with patch.object(p,"stage_question",return_value={"external_sent":False}) as ask:
             p.file_preview_claude(ref)
             prompt,flag=ask.call_args.args;self.assertTrue(flag);self.assertNotIn("SYNTHETIC ONLY",prompt);self.assertNotIn("excerpt",prompt);self.assertNotIn("sha256",prompt)
         self.assertNotIn("raw",f.STATE[ref])
@@ -72,7 +72,7 @@ class FileTests(unittest.TestCase):
         data=base64.b64encode(b"Public domain fixture, no private information").decode()
         with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"disabled"}):
             with self.assertRaises(ValueError):f.inline("txt",data,False,True)
-        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"approved"}),patch.object(p,"ask_claude") as send:
+        with patch.dict(os.environ,{"CLOUD_MEDIA_PREVIEW":"approved","CLOUD_PUBLIC_FILE_PREVIEW":"approved"}),patch.object(p,"stage_question") as send:
             for synthetic,public in [(False,False),(True,True)]:
                 with self.assertRaises(ValueError):f.inline("txt",data,synthetic,public)
             r=f.inline("txt",data,False,True);self.assertEqual(r["data_scope"],"public_nonconfidential");self.assertFalse(r["synthetic_only"])

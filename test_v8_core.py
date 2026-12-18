@@ -413,6 +413,14 @@ class V8Tests(unittest.TestCase):
             self.assertIn(core.QUESTION_GATE, str(caught.exception))
             # A review prompt the runtime built is not caller text and must still stage.
             self.assertEqual(cloud.stage_question("Synthetic numeric check", True)["external_sent"], False)
+        # Every runtime-built prompt must reach stage_question, not the gated name, or it
+        # breaks whenever the gate is off. Checked at the source because the paths that
+        # call it need parsers that are not installed on every platform, so a test that
+        # exercises them is skipped or already failing on Windows and would hide this.
+        import inspect
+        for builder in (cloud.file_preview_claude, cloud._prepare_v8, cloud.prepare_round):
+            body = inspect.getsource(builder)
+            self.assertNotIn("ask_claude(", body, builder.__name__)
         with patch.dict("os.environ", {core.QUESTION_GATE: "approved"}):
             self.assertIn("ask_claude", cloud_tool_names())
 
