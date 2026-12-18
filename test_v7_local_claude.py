@@ -27,10 +27,18 @@ import v8_core as v8
 from pathlib import Path
 
 
-def http(port, method, path, body=None, headers=None):
+def http(port, method, path, body=None, headers=None, authenticated=True):
+    """Request the approval server. Authenticated by default: these tests act as the owner,
+    so the path is prefixed with the session id unless a test is about its absence."""
+    # Only approval paths get the prefix: this helper also posts to /mcp on the other
+    # server, which knows nothing about approval sessions.
+    approval = path == "/" or path.startswith("/review/")
+    target = path
+    if authenticated and approval and C.SESSION["id"]:
+        target = f"/s/{C.SESSION['id']}" + path
     c = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
-        c.request(method, path, body, headers or {})
+        c.request(method, target, body, headers or {})
         r = c.getresponse()
         return r.status, r.read().decode()
     finally:
@@ -261,6 +269,102 @@ class LocalClaudeTests(unittest.TestCase):
         self.assertEqual((r["status"], r["external_sent"]), ("rejected", False))
         self.assertEqual(self.sent, [])
 
+    def test_approval_needs_the_owner_session_not_just_loopback(self):
+        """Reaching 127.0.0.1 used to be the whole owner check, so any local process could
+        read a pending prompt and approve it."""
+        self.approval = v7_local.enable_local_claude(0)
+        port = self.approval.server_port
+        ref = self.staged()
+        with self.fake("Fine."):
+            bad, p = self.call("v7_local_claude_ask", transfer_ref=ref, question="Secret question")
+            self.assertFalse(bad, p)
+            review = p["review_ref"]
+            path = "/review/" + review
+            # Nothing is revealed and nothing is decided without the session cookie.
+            for target in ("/", path, f"/s/not-the-real-session-id{path}"):
+                status, page = http(port, "GET", target, authenticated=False)
+                self.assertEqual(status, 401, target)
+                self.assertNotIn("Secret question", page)
+                self.assertNotIn("300,45", page)
+            form = {"Content-Type": "application/x-www-form-urlencoded"}
+            body = urlencode({"csrf": C.STATE[review]["csrf"], "sha": p["preview_sha256"]})
+            self.assertEqual(http(port, "POST", path, body, form, authenticated=False)[0], 401)
+            self.assertEqual(C.STATE[review]["status"], "pending")
+            self.assertEqual(self.sent, [])
+            # A wrong unlock token hands out no session, and a non-ASCII one is refused
+            # rather than raising inside compare_digest.
+            for bad in ("wrong", "ab", "%C3%A9", ""):
+                self.assertEqual(http(port, "GET", f"/unlock?token={bad}", authenticated=False)[0], 403, bad)
+            self.assertEqual(http(port, "GET", path, authenticated=False)[0], 401)
+            # The owner's token opens the session, once.
+            token = C.SESSION["token"]
+            self.assertEqual(http(port, "GET", f"/unlock?token={token}", authenticated=False)[0], 200)
+            self.assertEqual(http(port, "GET", f"/unlock?token={token}", authenticated=False)[0], 403,
+                             "the unlock token must be single use")
+            # No cookie is issued: cookies are scoped by host and not by port, so one for
+            # 127.0.0.1 would also go to any other service on another loopback port.
+            c = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", f"/s/{C.SESSION['id']}/", None, {})
+                r = c.getresponse(); r.read()
+                self.assertIsNone(r.getheader("Set-Cookie"))
+            finally:
+                c.close()
+            status, page = http(port, "GET", path)
+            self.assertEqual(status, 200)
+            self.assertIn("Secret question", page)
+            # Links keep the owner inside the session rather than dropping them to /.
+            self.assertIn(f"/s/{C.SESSION['id']}/", page)
+            # The form token is derived from the session, so the task's own csrf, which is
+            # the same for every reader, cannot post even with a valid cookie.
+            shown = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+            self.assertNotEqual(shown, C.STATE[review]["csrf"])
+            self.assertEqual(http(port, "POST", path, body, form)[0], 400)
+            self.assertEqual(C.STATE[review]["status"], "pending")
+            self.assertEqual(self.sent, [])
+            good = urlencode({"csrf": shown, "sha": p["preview_sha256"], "action": "reject"})
+            self.assertEqual(http(port, "POST", path, good, form)[0], 200)
+            self.assertEqual(C.STATE[review]["status"], "rejected")
+            self.assertEqual(self.sent, [])
+
+    def test_the_session_file_is_rewritten_on_every_server_start(self):
+        """The first ACL I wrote granted this account read only, so the second start could
+        not rewrite its own session file and no token was published at all."""
+        seen = []
+        # Pin the private directory: this test is about rewriting the file, and another
+        # module clears the environment, which would otherwise leave nowhere to write.
+        with tempfile.TemporaryDirectory(prefix="ask-claude-session-") as home, \
+                patch.dict("os.environ", {"LOCALAPPDATA": home, "XDG_RUNTIME_DIR": home}):
+            for _ in range(3):
+                server = C.start_approval_server(0)
+                try:
+                    path = C.SESSION["path"]
+                    self.assertIsNotNone(path, "no session file was written")
+                    written = path.read_text(encoding="utf-8")
+                    self.assertTrue(written.startswith("http://127.0.0.1:"))
+                    self.assertIn(C.SESSION["token"], written)
+                    # The signing key stays in memory; only the unlock token is published.
+                    self.assertNotIn(C.SESSION["secret"], written)
+                    seen.append(C.SESSION["token"])
+                finally:
+                    server.shutdown()
+                    server.server_close()
+        # A restart must invalidate the old secret, not reuse it.
+        self.assertEqual(len(set(seen)), 3)
+
+    def test_the_session_token_never_reaches_the_mcp_caller(self):
+        """ChatGPT receives approval_url. If the token travelled with it, the caller could
+        authenticate as the owner and the whole check would be decorative."""
+        self.approval = v7_local.enable_local_claude(0)
+        ref = self.staged()
+        with self.fake("Fine."):
+            bad, p = self.call("v7_local_claude_ask", transfer_ref=ref, question="Any question")
+            self.assertFalse(bad, p)
+            for blob in (json.dumps(p), json.dumps(self.call("v7_local_claude_list")[1])):
+                for value in (C.SESSION["token"], C.SESSION["id"], C.SESSION["secret"]):
+                    self.assertNotIn(value, blob)
+            self.assertNotIn("unlock", json.dumps(p))
+
     def test_inbox_list_audit_and_open(self):
         with tempfile.TemporaryDirectory() as d:
             audit = os.path.join(d, "audit.jsonl")
@@ -285,7 +389,9 @@ class LocalClaudeTests(unittest.TestCase):
             # so a caller can see "done" before the line lands. Wait for the line.
             for _ in range(100):
                 text = Path(audit).read_text(encoding="utf-8")
-                events = [json.loads(line)["event"] for line in text.splitlines()]
+                # Session events belong to the server run, not to this review's lifecycle.
+                events = [json.loads(line)["event"] for line in text.splitlines()
+                          if not json.loads(line)["event"].startswith(("session_", "unlock_"))]
                 if len(events) >= 3:
                     break
                 time.sleep(0.02)

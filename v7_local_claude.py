@@ -15,6 +15,7 @@ tunnelled MCP port). Nothing is sent until the owner presses Approve there. Appr
 runs the signed-in Claude Code CLI once, with no tools, no MCP servers and no saved
 session. An optional audit log records events and hashes, never file content.
 """
+import hmac
 import html
 import json
 import os
@@ -485,6 +486,134 @@ def v7_local_claude_list():
     return {"reviews": items, "inbox_url": f"http://127.0.0.1:{PORT['value']}/"}
 
 
+# Reaching 127.0.0.1 used to be the whole of the owner check, so any process on the
+# machine could read a pending prompt and approve it. A per-run secret now stands in front
+# of both the page and the post. What this does and does not do:
+#   - Another user account on the machine cannot read the token file, so it cannot reach
+#     the pages at all.
+#   - A process that merely probes loopback, having never read the token, gets 401.
+#   - Code running AS the owner can read the token file and the browser's cookies. Nothing
+#     at this layer can stop that, and this change does not claim to.
+# The token never goes to the MCP caller: approval_url stays bare, so ChatGPT cannot
+# authenticate. The owner gets it from the server's own startup line, from the file, or
+# from the browser this process opens itself.
+SESSION = {"token": None, "id": None, "secret": None, "path": None, "acl_narrowed": False}
+TOKEN_SHAPE = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
+
+
+def _session_file(port=None):
+    """An owner-private path for this server's session file, or None.
+
+    One file per port. A single fixed name makes two runtimes on one machine fight over it:
+    the second start finds the first one's file, and exclusive creation then publishes
+    nothing at all.
+
+    No fallback to a shared temporary directory: there another account can pre-create the
+    directory, and the secret would be written somewhere it can be read or swapped.
+    """
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_RUNTIME_DIR")
+    if not base and os.name != "nt":
+        home = os.environ.get("HOME")
+        base = f"{home}/.cache" if home else None
+    if not base:
+        return None
+    port = PORT["value"] if port is None else port
+    return Path(base) / "ask-claude-v7" / f"approval-session-{int(port)}.txt"
+
+
+def _owner_only(path):
+    """Tighten an existing empty file to this account alone. True when that was done.
+
+    This narrows an ACL that already excludes other users: the file only ever lives in an
+    owner-private directory, since _session_file refuses any shared location. So a failure
+    here loses the extra narrowing, not the boundary, and the file is still published.
+    """
+    if os.name != "nt":
+        return True  # created with 0o600 already
+    user = os.environ.get("USERNAME")
+    if not user:
+        return False
+    try:
+        # F, not R: the grant must still let this account rewrite the file on the next
+        # server start. R locked the owner out of its own session file.
+        done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL, timeout=15, check=False)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _write_session_file(token, port):
+    """Publish the unlock URL where only the owner's account can read it, or nowhere.
+
+    The file is created exclusively, so a name planted between the unlink and the create is
+    not written through, then narrowed to this account, then written. The directory is
+    owner-private either way, which is the boundary; SESSION["acl_narrowed"] records whether
+    the extra narrowing succeeded. With no private directory at all nothing is published and
+    the startup line is the only way to get the token.
+    """
+    path = _session_file(port)
+    if path is None:
+        return None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        # O_EXCL so a name planted between the unlink and here is not followed, and
+        # O_NOFOLLOW where it exists so a symlink is refused rather than written through.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        handle = os.open(path, flags, 0o600)
+    except (OSError, ValueError):
+        return None
+    try:
+        SESSION["acl_narrowed"] = _owner_only(path)
+        with os.fdopen(handle, "w", encoding="utf-8") as f:
+            f.write(f"http://127.0.0.1:{port}/unlock?token={token}\n")
+        return path
+    except (OSError, ValueError):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+
+
+def _new_session():
+    """Mint this run's owner secret. Restarting the server invalidates every old cookie."""
+    token = secrets.token_urlsafe(32)
+    # Three separate values. token is consumed at first unlock; id addresses the session in
+    # the URL; secret signs the approval forms and is never sent anywhere. Signing with the
+    # token would leave the forms unsigned the moment it is consumed.
+    SESSION.update(token=token, id=secrets.token_urlsafe(32),
+                   secret=secrets.token_urlsafe(32), path=None, acl_narrowed=False)
+    port = PORT["value"]
+    SESSION["path"] = _write_session_file(token, port)
+    url = f"http://127.0.0.1:{port}/unlock?token={token}"
+    if SETTINGS.get("open_browser"):
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
+    _audit("session_started", "-", session_file=str(SESSION["path"]) if SESSION["path"] else None)
+    return url
+
+
+def session_unlock_url():
+    """The owner's one-time unlock link. For the process that started the server."""
+    if not SESSION["token"]:
+        raise ValueError("Approval server is not running")
+    return f"http://127.0.0.1:{PORT['value']}/unlock?token={SESSION['token']}"
+
+
+def _form_token(ref):
+    """The approval form's token, bound to this session.
+
+    Not the task's own csrf: that value is the same for every reader, so one captured
+    anywhere would post anywhere. This is derived from the session secret, so a form
+    token from one session is useless in another and useless without the cookie.
+    """
+    if not SESSION["secret"]:
+        return ""
+    return hmac.new(SESSION["secret"].encode(), ref.encode(), "sha256").hexdigest()
+
+
 STYLE = ("body{font:16px/1.5 system-ui,sans-serif;max-width:760px;margin:32px auto;padding:0 16px;color:#1a1a1a}"
          "h1{font-size:22px}pre{white-space:pre-wrap;background:#f4f4f4;padding:12px;border-radius:6px}"
          "button{font-size:16px;padding:8px 18px;margin-right:8px;border-radius:6px;border:1px solid #888;cursor:pointer}"
@@ -497,7 +626,7 @@ PAGE = """<!doctype html><html lang="en"><meta charset="utf-8"><title>Approve lo
 <form method="post"><input type="hidden" name="csrf" value="{csrf}"><input type="hidden" name="sha" value="{sha}">
 <button class="ok" type="submit" name="action" value="approve">Approve and send to Claude</button>
 <button type="submit" name="action" value="reject">Reject</button></form>
-<p><a href="/">All reviews</a></p></body></html>"""
+<p><a href="{inbox}">All reviews</a></p></body></html>"""
 INBOX = """<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="refresh" content="10">
 <title>Local Claude reviews</title><style>{style}</style><body><h1>Local Claude reviews</h1>
 <table><tr><th>Review</th><th>Kind</th><th>Status</th><th>Expires in</th></tr>{rows}</table>
@@ -530,23 +659,84 @@ class ApprovalHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _note(self, code, text):
-        self._send(code, f'<!doctype html><meta charset="utf-8"><style>{STYLE}</style><p>{text}</p><p><a href="/">All reviews</a></p>')
+        self._send(code, f'<!doctype html><meta charset="utf-8"><style>{STYLE}</style><p>{text}</p>')
 
     def _ref(self):
-        parts = self.path.split("?")[0].split("/")
+        parts = self._rest_of_path().split("/")
         return parts[2] if len(parts) == 3 and parts[1] == "review" else None
+
+    def _authenticated(self):
+        """True when the request's path carries this run's session id.
+
+        In the path and not a cookie. Browser cookies are scoped by host and not by port,
+        so a cookie for 127.0.0.1 would also be sent to any other service the owner opens
+        on another loopback port, which could then read prompts and approve them. This
+        page forbids scripts by its own content-security policy, so sessionStorage and a
+        request header are not available either; the path is the one place left that is
+        specific to this origin. It does mean the id appears in browser history, the same
+        exposure the unlock token already had.
+        """
+        expected = SESSION["id"]
+        if not expected:
+            return False
+        got = self._session_in_path()
+        if not got or not TOKEN_SHAPE.match(got):
+            return False
+        return secrets.compare_digest(got, expected)
+
+    def _session_in_path(self):
+        parts = self.path.split("?")[0].split("/")
+        return parts[2] if len(parts) >= 3 and parts[1] == "s" else None
+
+    def _rest_of_path(self):
+        """What follows /s/<id>, so one router serves the inbox and the review pages."""
+        parts = self.path.split("?")[0].split("/")
+        return "/" + "/".join(parts[3:]) if len(parts) >= 3 and parts[1] == "s" else self.path.split("?")[0]
+
+    def _unlock(self):
+        """Exchange the owner's startup token, once, for a session path."""
+        token = parse_qs(self.path.partition("?")[2]).get("token", [""])[0]
+        # Checked before compare_digest, which raises TypeError on non-ASCII input.
+        if not SESSION["token"] or not TOKEN_SHAPE.match(token) or not secrets.compare_digest(token, SESSION["token"]):
+            _audit("unlock_rejected", "-")
+            # No hint about the token's shape or whether one was close.
+            return self._note(403, "Not authorized, or this link has already been used. "
+                                   "Restart the local runtime to issue a new one.")
+        # Single use. The session stands on its own afterwards, so a copy of this URL left
+        # in browser history cannot open a second one.
+        SESSION["token"] = None
+        try:
+            if SESSION["path"]:
+                Path(SESSION["path"]).unlink(missing_ok=True)
+        except OSError:
+            pass
+        _audit("unlock_accepted", "-")
+        self._send(200, '<!doctype html><meta charset="utf-8"><style>' + STYLE +
+                   '</style><p>This browser now holds the approval session for this server '
+                   f'run. <a href="/s/{SESSION["id"]}/">Open the reviews</a>.</p>')
+
+    def _unauthorized(self):
+        return self._note(401, "This page needs the owner's approval session. Open the "
+                               "unlock link printed when the local runtime started, in a "
+                               "browser on this computer.")
 
     def _inbox(self):
         rows = []
         for item in v7_local_claude_list()["reviews"]:
-            link = f'<a href="/review/{item["review_ref"]}">{html.escape(item["summary"])}</a>'
+            link = f'<a href="/s/{SESSION["id"]}/review/{item["review_ref"]}">{html.escape(item["summary"])}</a>'
             rows.append(f"<tr><td>{link}</td><td>{item['kind']}</td><td>{item['status']}</td><td>{item['expires_in']} s</td></tr>")
         self._send(200, INBOX.format(style=STYLE, rows="".join(rows) or '<tr><td colspan="4">No reviews.</td></tr>'))
 
     def do_GET(self):
         if not self._local():
             return self.send_error(403)
-        if self.path.split("?")[0] == "/":
+        if self.path.split("?")[0] == "/unlock":
+            return self._unlock()
+        # Checked before the inbox and before any task is looked up, so an unauthenticated
+        # caller learns neither the summaries nor whether a given ref exists.
+        if not self._authenticated():
+            return self._unauthorized()
+        if self._rest_of_path() == "/":
             return self._inbox()
         ref = self._ref()
         if not ref:
@@ -559,7 +749,7 @@ class ApprovalHandler(BaseHTTPRequestHandler):
             if task["status"] != "pending":
                 return self._note(200, f"Review status: {html.escape(task['status'])}. You can close this page.")
             page = PAGE.format(style=STYLE, summary=html.escape(task["summary"]), prompt=html.escape(task["prompt"]),
-                               sha=task["sha"], csrf=task["csrf"])
+                               sha=task["sha"], csrf=_form_token(ref), inbox=f"/s/{SESSION['id']}/")
         self._send(200, page)
 
     def _body_size(self):
@@ -589,12 +779,21 @@ class ApprovalHandler(BaseHTTPRequestHandler):
         if not self._local() or not ref:
             self._drain(size)
             return self.send_error(403 if not self._local() else 404)
+        if not self._authenticated():
+            self._drain(size)
+            _audit("approval_unauthenticated", ref or "-")
+            return self._unauthorized()
         if size is None:
             return self._note(400, "Not accepted: invalid, expired or already decided.")
         try:
             form = parse_qs(self.rfile.read(size).decode())
             action = form.get("action", ["approve"])[0]
-            decide(ref, form["csrf"][0], form["sha"][0], action)
+            # The session-bound token first: a task csrf captured elsewhere must not post.
+            if not secrets.compare_digest(form["csrf"][0], _form_token(ref)):
+                raise ValueError("Approval form token does not match this session")
+            with LOCK:
+                task_csrf = _get(ref)["csrf"]
+            decide(ref, task_csrf, form["sha"][0], action)
         except (ValueError, KeyError, IndexError, UnicodeDecodeError):
             return self._note(400, "Not accepted: invalid, expired or already decided.")
         if action == "reject":
@@ -606,6 +805,7 @@ def start_approval_server(port=APPROVAL_PORT, open_browser=False, audit_log=None
     server = ExclusiveLoopbackServer(("127.0.0.1", port), ApprovalHandler)
     PORT["value"] = server.server_port
     SETTINGS.update(open_browser=bool(open_browser), audit_log=str(audit_log) if audit_log else None)
+    _new_session()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
