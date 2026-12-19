@@ -170,3 +170,27 @@ cookie store. Nothing at this layer stops that. What it does stop is another use
 the machine, which cannot read the file, and any process that probes loopback without having
 read it.
 
+## What each server calls itself
+
+The three advertised names are unchanged, and not by neglect. `V8_RELEASE.md` already
+records that the `v7_*` tool names are kept for connectors cached on the caller's side;
+`serverInfo.name` is the connector's identity on that side too, so renaming it would make
+the owner re-add the connector. The names stay:
+
+| name | generation | contract |
+|---|---|---|
+| `ask-claude-v7-local-synthetic` | v8 | `ask-claude-v8.1` |
+| `ask-claude-cloud-private` | v8 when the V7 exchange is on, else v6 | `ask-claude-v8.1`, else none |
+| `ask-claude-cloud-public-demo` | v6 | none |
+
+The first row is the confusion the audit reported: the name reads v7 while the runtime
+serves the v8.1 contract. Since the name cannot change, it is no longer what tells a caller
+which contract it reached. Every `initialize` now returns `generation` and `contract`
+beside the name, so a caller reads the contract instead of guessing from a frozen string.
+
+The V6 version is now one constant. `shared_v6.VERSION` had `6.0.0-preview.3`,
+`cloud_tools` had `6.0.0-cloud-preview.3` and `cloud_private` had `6.0.0-cloud-preview.6.3`:
+three strings for one generation, drifting apart because each was edited on its own. The
+other two now import `shared_v6.VERSION`, which carries `6.0.0-cloud-preview.6.3`. The V8
+versions stay separate, since they are a different generation.
+

@@ -14,3 +14,7 @@ services:
         sync: false
       - key: CLAUDE_MODEL
         sync: false
+      # Owner opt-in for the standalone question path, as V8_RELEASE.md describes.
+      # Approval still gates every send; this decides whether the tools exist.
+      - key: V8_STANDALONE_QUESTIONS
+        value: approved

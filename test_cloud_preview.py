@@ -12,6 +12,11 @@ import sys
 from pathlib import Path
 import cloud_preview as app
 
+def shared_v6_version():
+    import shared_v6
+    return shared_v6.VERSION
+
+
 class PreviewTests(unittest.TestCase):
     def setUp(self):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
@@ -98,12 +103,29 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(self.request("GET", "/v6-demo")[0], 401)
             status, body = self.request("GET", "/v6-demo", auth=self.auth)
             self.assertEqual(status, 200)
-            self.assertIn("6.0.0-preview.3", body)
+            # From shared_v6.VERSION, now the single V6 version for every V6 surface.
+            self.assertIn(shared_v6_version(), body)
 
     def test_csv_route_requires_auth(self):
         with patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
             self.assertEqual(self.request("GET", "/csv")[0], 401)
             self.assertEqual(self.request("GET", "/csv", auth=self.auth)[0], 200)
+
+    def test_approval_link_survives_a_client_tracking_query(self):
+        """ChatGPT appends utm_source to the approval link it renders. The ref checks
+        used to read it as part of the ref and answer 404 on a valid approval."""
+        ref = app.cloud_private.create({"status": "pending", "prompt": "Synthetic question",
+                                        "sha": "0" * 64, "csrf": "c" * 32})
+        with patch.dict(os.environ, {"CLOUD_PRIVATE_LOOPBACK": "enabled"}), \
+             patch.object(app, "READY", True), patch.object(app, "PASSWORD", self.password):
+            plain = self.request("GET", "/private-review/" + ref, auth=self.auth)
+            tracked = self.request("GET", "/private-review/" + ref + "?utm_source=chatgpt.com", auth=self.auth)
+            unknown = self.request("GET", "/private-review/nosuchref?utm_source=chatgpt.com", auth=self.auth)
+        self.assertEqual(plain[0], 200)
+        self.assertIn("Synthetic question", plain[1])
+        self.assertEqual(tracked, plain)
+        # An unknown ref is an expired approval, not a missing route.
+        self.assertEqual(unknown[0], 400)
 
     def test_multipart_upload(self):
         from cloud_tools import extract_upload, SAMPLE, analyze_csv

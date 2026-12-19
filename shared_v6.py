@@ -2,7 +2,10 @@
 from decimal import Decimal
 from hashlib import sha256
 import json
-VERSION="6.0.0-preview.3"
+# The single V6 version. cloud_tools and cloud_private import this rather than each
+# keeping their own: they had drifted to 6.0.0-cloud-preview.3 and 6.0.0-cloud-preview.6.3
+# against this module's 6.0.0-preview.3, three strings for one generation.
+VERSION="6.0.0-cloud-preview.6.3"
 def money(x): return str(Decimal(x).quantize(Decimal(".01")))
 def pct(a,b): return money(Decimal(a)*100/Decimal(b))
 def reconciliation():
